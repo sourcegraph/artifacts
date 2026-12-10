@@ -6,6 +6,58 @@ extend type Query {
     Only site admins may query this.
     """
     execdManagerEnrollment: ExecdManagerEnrollment
+    """
+    Whether the Executors v3 manager can enroll and has enrolled, with the
+    trusted enrollment keys. Unlike execdManagerEnrollment, it is available
+    before the manager first enrolls.
+
+    Only site admins may query this.
+    """
+    execdEnrollmentStatus: ExecdEnrollmentStatus!
+    """
+    The most recent groups of Executors v3 enrollment requests that reached
+    Sourcegraph in the last 7 days, at most 10, the most recent first. A group
+    counts the requests with the same reason and key ID. Requests that do not
+    reach Sourcegraph, such as requests blocked by the network, are not
+    recorded.
+
+    Only site admins may query this.
+    """
+    execdEnrollmentAttempts: [ExecdEnrollmentAttempt!]!
+    """
+    The session pools of the Executors v3 manager, ordered by name, with their
+    current session counts. Sourcegraph asks the manager through the gateway on
+    each request. The field fails when the manager cannot be reached.
+
+    Only site admins may query this.
+    """
+    execdPools: ExecdPools!
+    """
+    The state of the execd relay, or null if
+    experimentalFeatures.execd.relayDebugURL is not set. Sourcegraph asks the
+    relay when publicKeys or tunnels is selected. Those fields fail when the
+    relay cannot be reached.
+
+    Only site admins may query this.
+    """
+    execdRelay: ExecdRelay
+    """
+    The execd sessions with activity in the last hour: the active sessions
+    first, then the others, each group with the most recent activity first.
+    The activity of a session is a change of the state of the session or of
+    one of its executions, or a refusal of the session by its pool. The list
+    has at most 50 sessions.
+
+    Only site admins may query this.
+    """
+    execdRecentSessions(
+        """
+        Only list the sessions of this manager pool, such as codeintel. The
+        pool is filtered before the list is cut to 50 sessions, and
+        totalCount counts only the sessions of the pool.
+        """
+        pool: String
+    ): ExecdRecentSessions!
 }
 
 """
@@ -26,4 +78,513 @@ type ExecdManagerEnrollment {
     public key.
     """
     lastEnrolledKeyID: String!
+}
+
+"""
+Whether the Executors v3 manager can enroll and has enrolled.
+"""
+type ExecdEnrollmentStatus {
+    """
+    The enrollment state, from the stored enrollment and the trusted keys.
+    """
+    state: ExecdEnrollmentState!
+    """
+    The enrollment of the manager, or null if it has not enrolled.
+    """
+    enrollment: ExecdManagerEnrollment
+    """
+    The valid public keys of experimentalFeatures.execd.enrollmentPublicKeys,
+    in the order of the site configuration.
+    """
+    trustedKeys: [ExecdEnrollmentKey!]!
+}
+
+"""
+The enrollment state of the Executors v3 manager.
+"""
+enum ExecdEnrollmentState {
+    """
+    The manager enrolled with a key that is still trusted.
+    """
+    ENROLLED
+    """
+    The manager has not enrolled.
+    """
+    NOT_ENROLLED
+    """
+    The manager enrolled with a key that is no longer trusted. Its credential
+    stays valid, but the manager cannot enroll again after it restarts.
+    """
+    KEY_NOT_TRUSTED
+    """
+    No enrollment keys are configured, so Sourcegraph rejects every enrollment.
+    """
+    DISABLED
+}
+
+"""
+A group of Executors v3 enrollment requests with the same reason and key ID.
+"""
+type ExecdEnrollmentAttempt {
+    """
+    Why the requests succeeded or failed.
+    """
+    reason: ExecdEnrollmentAttemptReason!
+    """
+    The key ID that the requests sent, or null if they did not send a valid
+    key ID. Anyone can send enrollment requests, so a key ID does not prove
+    that the sender has the private key.
+    """
+    keyID: String
+    """
+    The number of requests.
+    """
+    count: Int!
+    """
+    The time of the first request.
+    """
+    firstAttemptAt: DateTime!
+    """
+    The time of the last request.
+    """
+    lastAttemptAt: DateTime!
+}
+
+"""
+Why an Executors v3 enrollment request succeeded or failed.
+"""
+enum ExecdEnrollmentAttemptReason {
+    """
+    The manager enrolled.
+    """
+    ENROLLED
+    """
+    No enrollment keys are configured.
+    """
+    DISABLED
+    """
+    The request was malformed.
+    """
+    INVALID_REQUEST
+    """
+    A key in experimentalFeatures.execd.enrollmentPublicKeys is not valid.
+    """
+    INVALID_KEY_CONFIGURATION
+    """
+    The key ID of the request is not the ID of a trusted key.
+    """
+    KEY_NOT_TRUSTED
+    """
+    Too many enrollment challenges were requested in one minute.
+    """
+    RATE_LIMITED
+    """
+    The signature of the request does not verify with the trusted key.
+    """
+    INVALID_SIGNATURE
+    """
+    The challenge of the request expired, was already used, or was not
+    issued for the key.
+    """
+    INVALID_CHALLENGE
+    """
+    Sourcegraph could not complete the request, for example because Redis or
+    the database failed.
+    """
+    UNAVAILABLE
+}
+
+"""
+A public key that the Executors v3 manager can enroll with.
+"""
+type ExecdEnrollmentKey {
+    """
+    The ID of the key: the unpadded base64url SHA-256 hash of the raw Ed25519
+    public key, as in ExecdManagerEnrollment.lastEnrolledKeyID.
+    """
+    id: String!
+    """
+    The PKIX PEM public key from the site configuration.
+    """
+    publicKey: String!
+}
+
+"""
+The session pools of the Executors v3 manager.
+"""
+type ExecdPools {
+    """
+    All pools, ordered by name.
+    """
+    nodes: [ExecdPool!]!
+}
+
+"""
+Whether an Executors v3 pool accepts new sessions.
+"""
+enum ExecdPoolState {
+    """
+    The pool accepts new sessions up to its maximum.
+    """
+    ACTIVE
+    """
+    The maximum of the pool is 0. Running sessions continue, and new sessions
+    wait until the pool is active again.
+    """
+    DRAINING
+    """
+    The pool is no longer configured but still has sessions. The manager
+    rejects new sessions of the pool. The pool disappears when its last session
+    ends.
+    """
+    RETIRED
+}
+
+"""
+A group of Executors v3 sessions with a maximum number of concurrent sessions,
+such as the sessions of Code Intel auto-indexing.
+"""
+type ExecdPool {
+    """
+    The name of the pool, such as codeintel.
+    """
+    name: String!
+    """
+    Whether the pool accepts new sessions.
+    """
+    state: ExecdPoolState!
+    """
+    The maximum number of concurrent sessions: the configured value, or else
+    the built-in one. 0 means that the pool drains, and -1 that it has no
+    limit. Starting, ready, and failed sessions count toward it.
+    """
+    maxSessions: Int!
+    """
+    The number of sessions that wait for their executor.
+    """
+    startingSessions: Int!
+    """
+    The number of sessions that can run commands.
+    """
+    readySessions: Int!
+    """
+    The number of failed sessions whose deletion has not started.
+    """
+    failedSessions: Int!
+    """
+    The number of sessions whose executors are being deleted. They do not count
+    toward maxSessions.
+    """
+    deletingSessions: Int!
+}
+
+"""
+The state of the execd relay.
+"""
+type ExecdRelay {
+    """
+    The public keys that the relay trusts.
+    """
+    publicKeys: ExecdRelayPublicKeys!
+    """
+    The established tunnels.
+    """
+    tunnels: [ExecdRelayTunnel!]!
+}
+
+"""
+The public keys that the execd relay trusts.
+"""
+type ExecdRelayPublicKeys {
+    """
+    The trusted keys.
+    """
+    keys: [ExecdRelayPublicKey!]!
+    """
+    The time that the set of trusted keys last changed, or null if the relay
+    has not read site configuration yet.
+    """
+    updatedAt: DateTime
+}
+
+"""
+The algorithm of a public key that the execd relay knows.
+"""
+enum ExecdRelayKeyAlgorithm {
+    ED25519
+}
+
+"""
+A public key that the execd relay knows.
+"""
+type ExecdRelayPublicKey {
+    """
+    The ID of the key.
+    """
+    keyID: String!
+    """
+    The algorithm of the key.
+    """
+    algorithm: ExecdRelayKeyAlgorithm!
+    """
+    The key as a PEM-encoded PKIX public key.
+    """
+    pem: String!
+}
+
+"""
+A tunnel from an execd gateway to the relay.
+"""
+type ExecdRelayTunnel {
+    """
+    The public key that signed the JWT of the tunnel.
+    """
+    publicKey: ExecdRelayPublicKey!
+    """
+    The issuer that the gateway sent in the JWT of the tunnel.
+    """
+    issuer: String!
+    """
+    The hostname that the gateway sent in the JWT of the tunnel.
+    """
+    hostname: String!
+    """
+    The remote address of the tunnel connection, as the relay sees it.
+    """
+    remoteAddr: String!
+    """
+    The time that the relay established the tunnel.
+    """
+    establishedAt: DateTime!
+}
+
+"""
+The execd sessions with activity in the last hour.
+"""
+type ExecdRecentSessions {
+    """
+    At most 50 sessions: the active sessions first, then the others, each
+    group with the most recent activity first.
+    """
+    nodes: [ExecdSession!]!
+    """
+    The number of sessions with activity in the last hour, also the sessions
+    that are not in nodes.
+    """
+    totalCount: Int!
+}
+
+"""
+The state of an execd session.
+"""
+enum ExecdSessionState {
+    """
+    Sourcegraph requested the session and waits for it to become ready.
+    """
+    CREATING
+    """
+    The session is ready and can run commands.
+    """
+    ACTIVE
+    """
+    Sourcegraph asked the manager to delete the session.
+    """
+    DELETING
+    """
+    The session did not become ready or stopped being usable.
+    """
+    FAILED
+    """
+    The manager deleted the session.
+    """
+    DELETED
+}
+
+"""
+Why an execd session waits for room in its pool.
+"""
+enum ExecdSessionPoolWaitReason {
+    """
+    The pool has as many sessions as its maximum.
+    """
+    POOL_FULL
+    """
+    The pool is draining: its maximum is 0, so it admits no new sessions
+    until it is active again.
+    """
+    POOL_DRAINING
+}
+
+"""
+A claim on an execd executor and its sandbox.
+
+Only site admins may query this, also through node.
+"""
+type ExecdSession implements Node {
+    """
+    The ID of the session in Sourcegraph.
+    """
+    id: ID!
+    """
+    The name that the manager gave the session, or null until the manager
+    accepts the session.
+    """
+    managerSessionID: String
+    """
+    The key that Sourcegraph sent to the manager to create the session, such
+    as codeintel-<job ID>-<attempt>.
+    """
+    requestID: String!
+    """
+    The state of the session.
+    """
+    state: ExecdSessionState!
+    """
+    The manager pool that the session counts toward, such as codeintel.
+    """
+    pool: String!
+    """
+    Why the session waits for room in its pool, or null when it does not
+    wait. A waiting session is CREATING: the manager refused to admit it to
+    its pool, and Sourcegraph asks again until the manager accepts it.
+    """
+    poolWaitReason: ExecdSessionPoolWaitReason
+    """
+    Why the session failed, or null.
+    """
+    failureReason: String
+    """
+    The time when Sourcegraph requested the session.
+    """
+    createdAt: DateTime!
+    """
+    The time when the session failed or was deleted, or null while it runs.
+    """
+    endedAt: DateTime
+    """
+    The time of the latest change of the state of the session or of one of its
+    executions, or of the latest refusal of the session by its pool.
+    """
+    lastActivityAt: DateTime!
+    """
+    The job that the session runs, or null when no job owns the session, for
+    example a session of the executor test.
+    """
+    job: ExecdSessionJob
+    """
+    The executions of the session, in the order that the session started
+    them, including retries.
+    """
+    executions: [ExecdExecution!]!
+}
+
+"""
+An executor queue job that an execd session runs.
+"""
+type ExecdSessionJob {
+    """
+    The executor queue of the job, such as codeintel or batches.
+    """
+    queue: String!
+    """
+    The ID of the job record in its queue: the ID of the auto-indexing job for
+    codeintel, and the ID of the batch spec workspace execution job for
+    batches. An ID is unique only within its queue. It is not a GraphQL node
+    ID.
+    """
+    id: Int!
+    """
+    The URL of the page of the job, or null when the queue has no job page.
+    """
+    url: String
+}
+
+"""
+The state of an execution in an execd session.
+"""
+enum ExecdExecutionState {
+    """
+    Sourcegraph asked the executor to run the command.
+    """
+    REQUESTED
+    """
+    The executor started the process.
+    """
+    STARTED
+    """
+    The process exited, with any exit code.
+    """
+    COMPLETED
+    """
+    The execution failed outside its process, for example because the session
+    was lost.
+    """
+    FAILED
+}
+
+"""
+One attempt of a command in an execd session.
+"""
+type ExecdExecution {
+    """
+    The key of the command in its session. Executions with the same key are
+    attempts of the same command.
+    """
+    commandKey: String!
+    """
+    The attempt of the command, starting at 1.
+    """
+    attempt: Int!
+    """
+    The program that the execution runs.
+    """
+    command: String!
+    """
+    The arguments of the program.
+    """
+    args: [String!]!
+    """
+    The working directory of the process, or null for the default directory of
+    the executor.
+    """
+    workingDirectory: String
+    """
+    The names of the environment variables of the process. Sourcegraph does not
+    store their values, which can be secret.
+    """
+    environmentVariableNames: [String!]!
+    """
+    The state of the execution.
+    """
+    state: ExecdExecutionState!
+    """
+    The process ID on the executor, or null until the process starts.
+    """
+    processID: Int
+    """
+    The exit code of the process, or null until the process exits.
+    """
+    exitCode: Int
+    """
+    Why the execution failed, or null.
+    """
+    failureReason: String
+    """
+    The time when Sourcegraph requested the execution.
+    """
+    createdAt: DateTime!
+    """
+    The time of the latest change of the state of the execution.
+    """
+    lastTransitionedAt: DateTime!
+    """
+    The time when the executor started the process, or null when the executor
+    did not report the start.
+    """
+    startedAt: DateTime
+    """
+    The time when the process exited or the execution failed, or null while it
+    runs.
+    """
+    finishedAt: DateTime
 }

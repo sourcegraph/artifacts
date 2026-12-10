@@ -1,0 +1,1 @@
+DROP TABLE IF EXISTS aggregated_user_statistics_refresh_states;

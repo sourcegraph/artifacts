@@ -1,0 +1,257 @@
+extend type Query {
+    """
+    Whether the auto-indexing configuration agent can be used on this instance by the
+    current user. False when the instance's license does not include AI features, when the
+    codeIntelAutoIndexing.agent.enabled site setting is off, or when the user is not an administrator.
+    """
+    codeIntelIndexingAgentAvailable: Boolean!
+
+    """
+    The most recent auto-indexing configuration agent run for a repository, or null if the
+    agent has never been run for it. Administrators only.
+    """
+    codeIntelIndexingAgentRun(repository: ID!): CodeIntelIndexingAgentRun
+
+    """
+    Auto-indexing configuration agent runs across all repositories, newest first.
+    Administrators only.
+    """
+    codeIntelIndexingAgentRuns(
+        """
+        Only runs that finished with this outcome.
+        """
+        outcome: CodeIntelIndexingAgentRunOutcome
+        """
+        Only runs that have not finished yet.
+        """
+        unfinished: Boolean
+        first: Int
+        after: String
+    ): CodeIntelIndexingAgentRunConnection!
+}
+
+extend type Mutation {
+    """
+    Starts the auto-indexing configuration agent for a repository. The agent inspects the
+    repository, runs candidate index jobs on executors, and saves a working auto-indexing
+    configuration, or records what an administrator must do when it cannot. If a run for the
+    repository is already queued or in progress, that run is returned instead of starting a
+    second one. Administrators only.
+    """
+    configureAutoIndexingWithAgent(repository: ID!): CodeIntelIndexingAgentRun!
+}
+
+"""
+How an auto-indexing configuration agent run ended.
+"""
+enum CodeIntelIndexingAgentRunOutcome {
+    """
+    The agent saved a configuration that produced a successful index.
+    """
+    CONFIGURED
+    """
+    An administrator must act before indexing can work; see intervention.
+    """
+    NEEDS_INTERVENTION
+    """
+    The agent exhausted its budget without a working configuration or a specific
+    action for an administrator.
+    """
+    GAVE_UP
+}
+
+"""
+The processing state of an auto-indexing configuration agent run.
+"""
+enum CodeIntelIndexingAgentRunState {
+    QUEUED
+    PROCESSING
+    """
+    The run hit a transient error and will be retried.
+    """
+    ERRORED
+    COMPLETED
+    """
+    The run failed before the agent could record an outcome; see failureMessage.
+    """
+    FAILED
+}
+
+"""
+What an administrator must do for a run that needs intervention.
+"""
+enum CodeIntelIndexingAgentInterventionKind {
+    """
+    Index jobs need executor secrets that are not configured; see neededSecrets.
+    """
+    MISSING_SECRETS
+    """
+    No available indexer can index the repository.
+    """
+    UNSUPPORTED_PROJECT
+    """
+    The indexer failed in a way the agent could not work around.
+    """
+    INDEXER_FAILURE
+    OTHER
+}
+
+"""
+What an administrator must do before auto-indexing can work for a repository.
+"""
+type CodeIntelIndexingAgentIntervention {
+    """
+    The category of what blocks auto-indexing.
+    """
+    kind: CodeIntelIndexingAgentInterventionKind!
+    """
+    The agent's explanation of what to do.
+    """
+    details: String!
+    """
+    Names of code intelligence executor secrets that must be created. Never values.
+    """
+    neededSecrets: [String!]!
+}
+
+"""
+Code in the repository that a configuration saved by the agent does not index.
+"""
+type CodeIntelIndexingAgentCoverageGap {
+    """
+    The language, as Sourcegraph's language statistics name it, for example "C++".
+    """
+    language: String!
+    """
+    The directory the gap is limited to, or null for the language across the repository.
+    """
+    root: String
+    """
+    The agent's explanation of why the code is not indexed.
+    """
+    reason: String!
+    """
+    How many bytes of code the language has in the repository at the run's
+    commit; null when the gap is limited to a directory, or when unknown.
+    """
+    bytes: Float
+}
+
+"""
+One step the agent took during a run.
+"""
+type CodeIntelIndexingAgentTranscriptEntry {
+    """
+    When the step was recorded.
+    """
+    time: DateTime!
+    """
+    The tool the agent called, or null for the run's own bookkeeping.
+    """
+    tool: String
+    """
+    A short description of the step and its result.
+    """
+    summary: String!
+    """
+    The ID of the PreciseIndex this step executed, if any.
+    """
+    indexJobID: ID
+}
+
+"""
+A run of the auto-indexing configuration agent for one repository.
+"""
+type CodeIntelIndexingAgentRun implements Node {
+    """
+    The ID of the run.
+    """
+    id: ID!
+    """
+    The repository the agent configures.
+    """
+    repository: CodeIntelRepository!
+    """
+    The commit the agent worked against; null until the run starts.
+    """
+    commit: String
+    """
+    The username of the administrator who started the run, if they still exist.
+    """
+    triggeredByUsername: String
+    """
+    Where the run is in its lifecycle.
+    """
+    state: CodeIntelIndexingAgentRunState!
+    """
+    Why the run failed, for state FAILED.
+    """
+    failureMessage: String
+    """
+    How the run ended; null while it is in progress or if it failed.
+    """
+    outcome: CodeIntelIndexingAgentRunOutcome
+    """
+    The agent's explanation of what it did and found, for the administrator.
+    """
+    summary: String
+    """
+    Set when outcome is NEEDS_INTERVENTION.
+    """
+    intervention: CodeIntelIndexingAgentIntervention
+    """
+    The configuration saved to the repository when outcome is CONFIGURED.
+    """
+    savedConfiguration: String
+    """
+    Code the saved configuration does not index, when outcome is CONFIGURED.
+    """
+    coverageGaps: [CodeIntelIndexingAgentCoverageGap!]!
+    """
+    How many index jobs the agent executed.
+    """
+    indexAttempts: Int!
+    """
+    The version of the agent (its prompt, tools, and configuration rules) that
+    processed the run; null until the run starts.
+    """
+    agentVersion: Int
+    """
+    The model reference the agent used; null until the run starts.
+    """
+    model: String
+    """
+    The steps the agent took, oldest first.
+    """
+    transcript: [CodeIntelIndexingAgentTranscriptEntry!]!
+    """
+    When the run was queued.
+    """
+    queuedAt: DateTime!
+    """
+    When the agent started working on the run; null while it is queued.
+    """
+    startedAt: DateTime
+    """
+    When the run finished; null while it is in progress.
+    """
+    finishedAt: DateTime
+}
+
+"""
+A list of auto-indexing configuration agent runs.
+"""
+type CodeIntelIndexingAgentRunConnection {
+    """
+    A page of runs, newest first.
+    """
+    nodes: [CodeIntelIndexingAgentRun!]!
+    """
+    The total number of runs matching the query.
+    """
+    totalCount: Int
+    """
+    Pagination information.
+    """
+    pageInfo: PageInfo!
+}

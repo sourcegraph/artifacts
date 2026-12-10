@@ -117,6 +117,7 @@ enum InferenceProviderAuthenticationKind {
     AZURE_IDENTITY
     GOOGLE_SERVICE_ACCOUNT
     GOOGLE_ADC
+    OAUTH
 }
 
 """
@@ -545,6 +546,7 @@ union InferenceProviderAuthentication =
     | InferenceProviderAzureIdentityAuthentication
     | InferenceProviderGoogleServiceAccountAuthentication
     | InferenceProviderGoogleADCAuthentication
+    | InferenceProviderOAuthAuthentication
 
 """
 API-key authentication.
@@ -626,6 +628,18 @@ type InferenceProviderGoogleADCAuthentication {
 }
 
 """
+Per-user OAuth authentication through an inference OAuth provider. Each user's
+requests carry their own access token, and requests without a user use the
+OAuth provider's service account.
+"""
+type InferenceProviderOAuthAuthentication {
+    """
+    The config ID of the inference OAuth provider in auth.providers (an AuthProvider with service type "inference").
+    """
+    oauthProvider: String!
+}
+
+"""
 An explicit route from a canonical model to a provider model.
 """
 type InferenceProviderExplicitModelRoute {
@@ -665,6 +679,11 @@ type InferenceModel {
     """
     lifecycle: InferenceModelLifecycle
     """
+    The model name sent to a provider when the provider's route for this model sets
+    no upstream model name, or null for an unknown model.
+    """
+    defaultUpstreamModelName: String
+    """
     Capabilities supported by this model.
     """
     capabilities: [InferenceModelCapability!]!
@@ -685,6 +704,12 @@ type InferenceModel {
     Provider kinds that can serve this model through an exact route.
     """
     supportedProviderKinds: [InferenceProviderKind!]!
+    """
+    The model's Amazon Bedrock model ID, such as anthropic.claude-sonnet-5-5, or null when
+    Amazon Bedrock providers cannot serve the model or its ID is not known. Cross-Region
+    inference profile IDs prefix it with global. or a geography such as us.
+    """
+    bedrockModelID: String
     """
     ACTIVE when directly used, UNUSED when cataloged but not directly used, or UNKNOWN when removed from the catalog.
     """
@@ -1019,6 +1044,11 @@ input InferenceProviderAuthInput {
     A Google service account key as JSON, or an empty value to preserve the existing value.
     """
     googleCredentialsJSON: String
+    """
+    The config ID of the inference OAuth provider to authenticate through.
+    Required for OAUTH.
+    """
+    oauthProvider: String
 }
 
 """

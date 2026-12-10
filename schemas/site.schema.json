@@ -70,6 +70,16 @@
       "group": "Search",
       "examples": [10]
     },
+    "search.index.historySize": {
+      "description": "The number of finished Zoekt index jobs to keep for each repository. Set to 0 to disable index job history.",
+      "type": "integer",
+      "minimum": 0,
+      "default": 20,
+      "group": "Search",
+      "!go": {
+        "pointer": true
+      }
+    },
     "search.largeFiles": {
       "description": "A list of file glob patterns where matching files will be indexed and searched regardless of their size. Files still need to be valid utf-8 to be indexed. The glob pattern syntax can be found here: https://github.com/bmatcuk/doublestar#patterns.",
       "type": "array",
@@ -201,14 +211,37 @@
           "additionalProperties": false,
           "properties": {
             "codeIntel": {
-              "description": "Use execd instead of normal executors for code intelligence auto-indexing. Restart workers after changing this setting. Execution is not implemented yet; leave this disabled.",
+              "description": "Use execd instead of normal executors for code intelligence auto-indexing. The worker runs each job in its own execd session: it sets up Docker and checks out the repository, runs the pre-index and indexer steps, and uploads the index. A job fails when the setup and checkout take more than 30 minutes, or when it runs for more than 1 hour after its session is ready. Changes apply without a restart.",
               "type": "boolean",
               "default": false
             },
+            "codeIntelConcurrency": {
+              "description": "DEPRECATED: Sourcegraph ignores this setting. Each worker process runs as many code intelligence auto-indexing jobs on execd as the maxSessions of the codeintel pool in pools allows.",
+              "deprecationMessage": "DEPRECATED: Set pools.codeintel.maxSessions instead.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "pools": {
+              "description": "The maximum number of concurrent execd sessions of each manager pool, by pool name. Sourcegraph applies these values to the manager and replaces changes made to the manager configuration in other ways. A pool that is not in this object keeps its built-in maximum: codeintel 16, batches 8, and default 4. A pool name that is not built in adds a pool. When a pool is full, new sessions wait until a session of that pool ends. The maxSessions of the codeintel pool also sets how many auto-indexing jobs each worker process runs on execd, and the maxSessions of the batches pool sets how many Batch Changes workspace execution jobs each worker process runs on execd. Changes apply without a restart.",
+              "type": "object",
+              "propertyNames": {
+                "maxLength": 63,
+                "pattern": "^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$"
+              },
+              "additionalProperties": {
+                "$ref": "#/definitions/ExecdPool"
+              },
+              "examples": [{ "codeintel": { "maxSessions": 8 }, "batches": { "maxSessions": 4 } }]
+            },
             "gatewayURL": {
-              "description": "The gateway URL for outbound Sourcegraph SDK session RPCs to execd. This is not an enrollment destination.",
+              "description": "The gateway URL for outbound Sourcegraph SDK session RPCs to execd. This is not an enrollment destination. Changes apply to new sessions without a restart.",
               "type": "string",
               "examples": ["http://execd-gateway.executors.svc:50052"]
+            },
+            "relayDebugURL": {
+              "description": "The URL of the debug listener of the execd relay, which serves the state of the relay for the Executors v3 managers page. The page does not show the relay when this is not set. Changes apply without a restart.",
+              "type": "string",
+              "examples": ["http://execd-relay.executors.svc:50055"]
             },
             "enrollmentPublicKeys": {
               "description": "Trusted PKIX PEM Ed25519 public keys for manager-initiated registration. Provision the corresponding PKCS#8 private key outside the manager in the execd-enrollment-key Secret. An empty list disables registration. Multiple keys allow rotation; removing a key blocks new enrollment but does not revoke issued credentials.",
@@ -229,7 +262,7 @@
           "default": "link-only"
         },
         "agents.contextFilters": {
-          "description": "Rules defining the repositories and files that Sourcegraph-owned AI agents and Sourcegraph MCP tools must never read or share with third-party LLM providers. A repository that matches an exclude rule is invisible to them, as if it did not exist.",
+          "description": "Rules defining the repositories that Sourcegraph-owned AI agents and Sourcegraph MCP tools must never read or share with third-party LLM providers. A repository that matches an exclude rule is invisible to them, as if it did not exist.",
           "$ref": "#/definitions/ContextFilters"
         },
         "monorepos": {
@@ -824,6 +857,12 @@
       "group": "BatchChanges",
       "default": true
     },
+    "batchChanges.agenticBatchChanges.unattended.enabled": {
+      "description": "Allows starting unattended Agentic Batch Changes agents, which can publish within their configured repositories and publication mode without another approval. Disabled by default. Disabling this setting prevents new unattended starts; existing agents and publication approvals remain active.",
+      "type": "boolean",
+      "group": "BatchChanges",
+      "default": false
+    },
     "batchChanges.attributionMode": {
       "description": "Controls how Batch Changes attribute the pull requests they open. \"bodyAndTrailer\" (the default) adds a backlink to the pull request description and a commit trailer. \"trailerOnly\" adds only the commit trailer, keeping the pull request description untouched to avoid notification noise.",
       "type": "string",
@@ -841,7 +880,7 @@
       "default": true
     },
     "batchChanges.disableAgentWebSearch": {
-      "description": "Disables web search for Agentic Batch Changes. This removes web search from the outer batch change agent and inner coding agent steps.",
+      "description": "Disables web search for the Agentic Batch Changes agent.",
       "type": "boolean",
       "group": "BatchChanges",
       "default": false
@@ -1040,6 +1079,48 @@
       },
       "group": "Code intelligence",
       "default": false
+    },
+    "codeIntelAutoIndexing.agent.enabled": {
+      "description": "Enables/disables the AI agent that configures auto-indexing for a repository on behalf of administrators. Disabled by default. The agent is available only if auto-indexing is enabled and the license includes AI Terms 2025.",
+      "type": "boolean",
+      "!go": {
+        "pointer": true
+      },
+      "group": "Code intelligence",
+      "default": false
+    },
+    "codeIntelAutoIndexing.agent.maxIndexAttempts": {
+      "description": "The maximum number of index jobs a single auto-indexing configuration agent run may execute, across all projects in the repository. After 2 hours a run starts no new jobs: it waits for the jobs it already started and then ends, so it holds one of the codeIntelAutoIndexing.agent.maxConcurrentRuns slots for about 2 hours plus however long those last jobs take. Waiting for a job someone else already queued does not count. Default is 30.",
+      "type": "integer",
+      "!go": {
+        "pointer": true
+      },
+      "group": "Code intelligence",
+      "default": 30
+    },
+    "codeIntelAutoIndexing.agent.maxIndexAttemptsPerRoot": {
+      "description": "The maximum number of index jobs a single auto-indexing configuration agent run may execute for one project, identified by its root directory and indexer image together. This keeps one hard project from using the whole codeIntelAutoIndexing.agent.maxIndexAttempts budget. Default is 3.",
+      "type": "integer",
+      "!go": {
+        "pointer": true
+      },
+      "group": "Code intelligence",
+      "default": 3
+    },
+    "codeIntelAutoIndexing.agent.maxConcurrentRuns": {
+      "description": "The maximum number of auto-indexing configuration agent runs that may execute concurrently. Default is 2.",
+      "type": "integer",
+      "!go": {
+        "pointer": true
+      },
+      "group": "Code intelligence",
+      "default": 2
+    },
+    "codeIntelAutoIndexing.agent.model": {
+      "description": "The model the auto-indexing configuration agent runs with, as a model reference such as \"anthropic::2024-10-22::claude-sonnet-5-5\". Only the agent's default model and the alternatives declared for it in internal/inference/models are accepted; saving any other value is rejected, and a stored value that is no longer supported after an upgrade falls back to the default model. Leave unset to use the default model.",
+      "type": "string",
+      "group": "Code intelligence",
+      "examples": ["anthropic::2024-10-22::claude-sonnet-5-5"]
     },
     "corsOrigin": {
       "description": "Required when using any of the native code host integrations for Phabricator, GitLab, or Bitbucket Server. It is a space-separated list of allowed origins for cross-origin HTTP requests which should be the base URL for your Phabricator, GitLab, or Bitbucket Server instance.",
@@ -1321,22 +1402,6 @@
                     "type": "string"
                   }
                 }
-              }
-            }
-          }
-        },
-        "symbols": {
-          "title": "SymbolConfiguration",
-          "description": "Configure symbol generation",
-          "type": "object",
-          "required": ["engine"],
-          "properties": {
-            "engine": {
-              "description": "Manually specify overrides for symbol generation engine per language",
-              "type": "object",
-              "additionalProperties": {
-                "type": "string",
-                "enum": ["universal-ctags", "scip-ctags", "off"]
               }
             }
           }
@@ -2612,6 +2677,7 @@
               "github",
               "gitlab",
               "http-header",
+              "inference",
               "openidconnect",
               "saml"
             ]
@@ -2641,6 +2707,9 @@
           },
           {
             "$ref": "#/definitions/HTTPHeaderAuthProvider"
+          },
+          {
+            "$ref": "#/definitions/InferenceAuthProvider"
           },
           {
             "$ref": "#/definitions/OpenIDConnectAuthProvider"
@@ -2674,6 +2743,14 @@
       "default": "0",
       "examples": ["2h"],
       "group": "Authentication"
+    },
+    "embeds.enabled": {
+      "description": "Allow code, diff, and snippet views under /embed/ to load. Set to false to block new embed page loads without restarting the server. This does not stop already-loaded embeds or disable their API access.",
+      "type": "boolean",
+      "default": true,
+      "!go": {
+        "pointer": true
+      }
     },
     "auth.allowEmbeddedAuth": {
       "description": "When enabled, the sign-in and sign-up pages can be loaded inside an iframe (e.g. for embedded applications). When disabled (the default), these pages reject framing requests using Sec-Fetch-Dest/Sec-Fetch-Site fetch metadata headers to prevent clickjacking attacks. Password reset endpoints are always protected regardless of this setting.",
@@ -3166,6 +3243,19 @@
     }
   },
   "definitions": {
+    "ExecdPool": {
+      "description": "One execd manager pool.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxSessions"],
+      "properties": {
+        "maxSessions": {
+          "description": "The maximum number of concurrent sessions of the pool. 0 drains the pool: new sessions wait, and sessions that run continue. -1 means no limit. The default pool cannot be 0, because sessions without a pool and diagnostics use it.",
+          "type": "integer",
+          "minimum": -1
+        }
+      }
+    },
     "SiteModelConfiguration": {
       "type": "object",
       "description": "BETA FEATURE, only enable if you know what you are doing. If set, Cody will use the new model configuration system and ignore the old 'completions' site configuration entirely.",
@@ -4175,6 +4265,58 @@
         }
       }
     },
+    "InferenceAuthProvider": {
+      "description": "An OAuth 2.0 authorization server that users connect their accounts to in their account security settings, so that inference requests can be sent with each user's own token. Users cannot sign in with it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "configID", "authorizationURL", "tokenURL", "clientID", "clientSecret"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "inference"
+        },
+        "configID": {
+          "description": "The identifier that inference providers reference this provider by.",
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "displayName": {
+          "$ref": "#/definitions/AuthProviderCommon/properties/displayName"
+        },
+        "authorizationURL": {
+          "description": "The authorization endpoint, such as https://auth.example.com/oauth2/authorize.",
+          "type": "string",
+          "format": "uri"
+        },
+        "tokenURL": {
+          "description": "The token endpoint, such as https://auth.example.com/oauth2/token.",
+          "type": "string",
+          "format": "uri"
+        },
+        "userInfoURL": {
+          "description": "An endpoint that returns the connected user as JSON, such as https://auth.example.com/userinfo. If set, users' account security settings show the name and username it returns. Connecting works without it.",
+          "type": "string",
+          "format": "uri"
+        },
+        "clientID": {
+          "description": "The client ID of the OAuth application registered for Sourcegraph, with https://<your-sourcegraph-url>/.auth/inference/callback as its redirect URI.",
+          "type": "string",
+          "minLength": 1
+        },
+        "clientSecret": {
+          "description": "The client secret of the OAuth application.",
+          "type": "string",
+          "minLength": 1
+        },
+        "scopes": {
+          "description": "The scopes to request. Include the scope that issues refresh tokens, such as offline_access, so users stay connected.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "OpenIDConnectAuthProvider": {
       "description": "Configures the OpenID Connect authentication provider for SSO.",
       "type": "object",
@@ -4436,6 +4578,16 @@
           "type": "string",
           "description": "The Client Secret of the GitHub OAuth app, accessible from https://github.com/settings/developers (or the same path on GitHub Enterprise)."
         },
+        "additionalScopes": {
+          "description": "Additional OAuth scopes to request during sign-in and account connection on self-hosted instances. Set to [\"workflow\"] to request the workflow access needed for full Batch Changes support alongside the default repo scope. Existing tokens are unchanged until the user authorizes again. GitHub App permissions must be configured on the App and its installations instead; OAuth scopes do not grant App permissions.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\s,]+$"
+          }
+        },
         "displayName": {
           "$ref": "#/definitions/AuthProviderCommon/properties/displayName"
         },
@@ -4682,6 +4834,15 @@
         "clientSecret": {
           "type": "string",
           "description": "The Client Secret of the Bitbucket OAuth app."
+        },
+        "apiScope": {
+          "description": "Repository scope to request during sign-in and account connection. Defaults to REPO_READ. Set to REPO_WRITE to also request write access for Batch Changes; first enable repository write permission on the incoming application link. Existing tokens are unchanged until the user authorizes again. The explicit Batch Changes connection flow continues to request write access regardless of this sign-in setting.",
+          "type": "string",
+          "enum": ["REPO_READ", "REPO_WRITE"],
+          "default": "REPO_READ",
+          "!go": {
+            "pointer": true
+          }
         },
         "displayName": {
           "$ref": "#/definitions/AuthProviderCommon/properties/displayName"
@@ -5189,6 +5350,7 @@
         },
         "filePathPatterns": {
           "description": "Regular expression which matches a set of file paths within the repository. The pattern is evaluated using Go regular expression syntax (https://golang.org/pkg/regexp/). By default, the pattern matches partially. Use \\\"^...$\\\" for whole-string matching.",
+          "doNotSuggest": true,
           "type": "array",
           "items": {
             "type": "string",
@@ -5200,11 +5362,11 @@
       "additionalProperties": false
     },
     "ContextFilters": {
-      "description": "Rules defining the repositories and files that Sourcegraph-owned AI agents must never read or share with third-party LLM providers.",
+      "description": "Rules defining the repositories that Sourcegraph-owned AI agents must never read or share with third-party LLM providers.",
       "type": "object",
       "properties": {
         "exclude": {
-          "description": "List of rules specifying repositories and files that Sourcegraph-owned AI agents must exclude from context.",
+          "description": "List of rules specifying repositories that Sourcegraph-owned AI agents must exclude from context.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/ContextFilterItem"

@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS batch_change_agent_spec_drafts_agent_version_tenant_last;

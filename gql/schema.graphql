@@ -328,8 +328,11 @@ type Mutation {
     - "user:all": Full control of all resources accessible to the user account.
     - "site-admin:sudo": Ability to perform any action as any other user. (Only site admins may create tokens
       with this scope.)
-    - "mcp": Access to MCP (Model Context Protocol) endpoints only. This is a limited scope that does not
-      grant full API access.
+    - "mcp": Search private code you can access, run Deep Search, and read agent activity through MCP.
+      Does not grant full API access.
+    - "mcp:write": Start Batch Changes agents and let them push branches and open pull requests in
+      repositories you can access. If an admin enabled unattended agents, start ones that publish
+      without asking you. Standing approvals stay after you revoke access.
 
     DurationSeconds: If provided, the number of seconds until the token expires automatically.
 
@@ -1108,6 +1111,27 @@ type Mutation {
     dismissNotification(id: ID!): Notification!
 
     """
+    Dismisses the viewer's notifications that the subject's page answers, and
+    returns them. For a ChangeRequest, these are its review requests. For a
+    BatchChangeAgent, these are its results, requests for attention, hand-overs,
+    and invitations, except repository access warnings.
+    """
+    dismissNotificationsForSubject(subject: ID!): [Notification!]!
+
+    """
+    Dismisses the viewer's personal notifications that occurred at or before seenAt. With site,
+    dismisses site notifications instead, for all administrators. That requires the
+    NOTIFICATIONS#WRITE permission, like dismissing one site notification.
+
+    Pass the lastOccurredAt of the newest notification that the viewer has seen, so that
+    notifications that occur later stay active. DateTime has second precision, so
+    notifications that occurred less than a second after seenAt are dismissed too.
+
+    A dismissed notification becomes active again when it recurs.
+    """
+    dismissAllNotifications(seenAt: DateTime!, site: Boolean = false): EmptyResponse!
+
+    """
     Deletes a notification by its ID.
 
     Admin notifications may only be deleted by site admins.
@@ -1231,9 +1255,8 @@ input AddExternalServiceInput {
     config: String!
     """
     The namespace this external service belongs to.
-    This can be used both for a user and an organization.
     """
-    namespace: ID
+    namespace: ID @deprecated(reason: "ignored, user and organization code host connections are no longer supported")
 }
 
 """
@@ -2014,8 +2037,7 @@ type Query {
         hashedName: String
     ): RepositoryRedirect
     """
-    Lists external services under given namespace.
-    If no namespace is given, it returns all external services.
+    Lists external services.
     """
     externalServices(
         """
@@ -2634,7 +2656,7 @@ type Query {
 
     """
     The effective retention period for incoming webhook event logs, in milliseconds.
-    Only available to site admins.
+    Requires the INTEGRATION_MANAGEMENT#READ permission.
     """
     webhookLogRetentionInMilliseconds: BigInt!
 
@@ -4498,7 +4520,7 @@ type Repository implements Node & GenericSearchResultInterface {
     """
     The primary programming language in the repository.
     """
-    language: String!
+    language: String! @deprecated(reason: "This field is deprecated and will be removed in a future release.")
     """
     The date when this repository was created on Sourcegraph.
     """
@@ -4576,6 +4598,12 @@ type Repository implements Node & GenericSearchResultInterface {
     is not enabled or supported for this repository.
     """
     textSearchIndex: RepositoryTextSearchIndex
+    """
+    The repository's index generations and the webservers that serve them, or null if the Zoekt
+    indexer is not enabled. Requires REPO_MANAGEMENT#READ or REPO_MANAGEMENT#WRITE permission, or
+    site-administrator access.
+    """
+    textSearchIndexGenerations: RepositoryTextSearchIndexGenerations
     """
     The URL to this repository.
     """
@@ -5332,6 +5360,15 @@ type MirrorRepositoryInfo {
     Only site admins can access this field. Null is returned otherwise.
     """
     shard: String
+        @deprecated(reason: "Use shards. With gitserver continuity, any of several shards serves a repository.")
+    """
+    The gitserver shards that hold the repository, sorted by address. With gitserver
+    continuity, these are the repository's warm replicas, any of which serves it;
+    otherwise, the one shard on which it is or will be cloned.
+    Only site admins can access this field. Null is returned otherwise, and while the
+    repository is not cloned.
+    """
+    shards: [String!]
     """
     Statistics about the repository's Git objects, references, and internal structure.
     This information is useful for repository optimization and debugging purposes.
@@ -5368,6 +5405,11 @@ type RepoCorruptionLog {
     The reason why this repository was regarded as corrupt
     """
     reason: String!
+    """
+    The time at which a successful clone cleared the corruption. Null while the corruption is ongoing, and when the
+    resolution time is unknown, such as for entries recorded before resolution times were stored.
+    """
+    resolvedAt: DateTime
 }
 
 """
@@ -5485,6 +5527,56 @@ type RepositoryTextSearchIndex {
     branches counts once. Null if no report included counts yet.
     """
     skippedFilesCount: BigInt
+}
+
+"""
+A repository's index generations and the webservers that serve them, with the
+Zoekt indexer enabled. textSearchIndexJobs lists its index jobs.
+"""
+type RepositoryTextSearchIndexGenerations {
+    """
+    The slot the repository belongs to, which decides the webservers that serve it.
+    """
+    slot: Int!
+    """
+    The webservers that keep the repository's slot, sorted by address. Searches use any of them that has the slot ready.
+    """
+    placement: [String!]!
+    """
+    The newest published index generation, if any.
+    """
+    latestGeneration: RepositoryTextSearchIndexGeneration
+    """
+    The index generation searches use, if any. It differs from latestGeneration
+    while a publication waits for enough webservers to prepare it.
+    """
+    activeGeneration: RepositoryTextSearchIndexGeneration
+    """
+    The webservers that have prepared the pending generation, if one is pending.
+    """
+    pendingAcknowledgements: [String!]!
+    """
+    The number of webservers that must prepare a generation before it is searched.
+    """
+    activationMinimum: Int!
+}
+
+"""
+An index generation of a repository.
+"""
+type RepositoryTextSearchIndexGeneration {
+    """
+    The generation number. It increases with every publication.
+    """
+    generation: Int!
+    """
+    The digest of the generation's manifest.
+    """
+    manifestDigest: String!
+    """
+    When the generation was published, or activated for the active generation.
+    """
+    timestamp: DateTime
 }
 
 """
@@ -6540,11 +6632,12 @@ type GitCommit implements Node {
     """
     Lists the programming languages present in the tree at this commit.
     """
-    languages: [String!]!
+    languages: [String!]! @deprecated(reason: "This field is deprecated and will be removed in a future release.")
     """
     List statistics for each language present in the repository.
     """
     languageStatistics: [LanguageStatistics!]!
+        @deprecated(reason: "This field is deprecated and will be removed in a future release.")
     """
     The log of commits consisting of this commit and its ancestors.
     """
@@ -7702,7 +7795,7 @@ type User implements Node & SettingsSubject & Namespace {
     """
     siteAdmin: Boolean!
     """
-    Personal notifications for this user.
+    Personal notifications for this user, most recent occurrence first (see Notification.lastOccurredAt).
     Only the user can access this field.
     """
     notifications(
@@ -8150,7 +8243,9 @@ type ExternalAccount implements Node {
     """
     The time at which this external account was marked as having expired
     credentials (e.g. because the OAuth token failed to refresh during a
-    permissions sync). Null when the account is in good standing. When
+    permissions sync). For an inference OAuth account, also the time its
+    provider first refused to refresh its token, because AI features fail until
+    it is reconnected. Null when the account is in good standing. When
     non-null, the user should be prompted to reconnect.
     """
     expiredAt: DateTime
@@ -8732,7 +8827,8 @@ type Site implements SettingsSubject {
     """
     alerts: [Alert!]!
     """
-    Notifications for site administrators. Only visible to site admins.
+    Notifications for site administrators, most recent occurrence first (see Notification.lastOccurredAt).
+    Only visible to site admins.
     """
     notifications(
         """
@@ -8828,6 +8924,12 @@ type Site implements SettingsSubject {
         Returns all users when omitted.
         """
         activeThisMonth: Boolean
+        """
+        Returns users that have (true) or have not (false) been denied a monthly active
+        user seat in the current calendar month (UTC) and still do not have one within
+        the current limit. Returns all users when omitted.
+        """
+        deniedThisMonth: Boolean
     ): SiteUsers!
 
     """
@@ -9285,6 +9387,12 @@ type Notification implements Node {
     """
     occurrenceCount: Int!
     """
+    When the current occurrence of this notification began: when it was created, when it
+    recurred after being dismissed, or when a new event, such as another review request, updated
+    it. Refreshing an active notification's content without a new event doesn't change it.
+    """
+    lastOccurredAt: DateTime!
+    """
     When this notification was created.
     """
     createdAt: DateTime!
@@ -9522,6 +9630,13 @@ type SiteUser {
     """
     activeThisMonthSince: DateTime
     """
+    When the user was first denied a monthly active user seat in the current calendar
+    month (UTC) because the license's limit was reached. Null if the user was not
+    denied this month, or holds a seat within the current limit. A user active this
+    month beyond a limit that a new license lowered holds no seat.
+    """
+    deniedThisMonthSince: DateTime
+    """
     Whether user is site admin or not.
     """
     siteAdmin: Boolean!
@@ -9601,6 +9716,10 @@ enum SiteUserOrderBy {
     When the user first became active in the current calendar month (UTC).
     """
     ACTIVE_THIS_MONTH
+    """
+    When the user was first denied a seat in the current calendar month (UTC).
+    """
+    DENIED_THIS_MONTH
 }
 
 """
@@ -9813,9 +9932,9 @@ type ProductSubscriptionStatus {
     actualUserCount: Int!
     """
     The date and time when the max number of user accounts that have been active on this Sourcegraph site for
-    the current license was reached. If no license is in use, returns an empty string.
+    the current license was reached. Null if no count has been recorded yet.
     """
-    actualUserCountDate: String!
+    actualUserCountDate: DateTime
     """
     The number of users allowed. If there is a license, this is equal to ProductLicenseInfo.userCount. Otherwise,
     it is the user limit for instances without a license.
@@ -10131,6 +10250,10 @@ type Webhook implements Node {
     Optional secret.
     """
     secret: String
+    """
+    Whether the webhook has a secret, so that deliveries are signed and can be trusted.
+    """
+    hasSecret: Boolean!
     """
     The last time this webhook was updated.
     """

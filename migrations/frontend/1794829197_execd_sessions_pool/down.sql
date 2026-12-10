@@ -1,0 +1,1 @@
+ALTER TABLE execd_sessions DROP COLUMN IF EXISTS pool;

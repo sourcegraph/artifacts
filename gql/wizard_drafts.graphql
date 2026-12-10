@@ -35,6 +35,11 @@ enum AuthWizardType {
     Gerrit authentication provider wizard.
     """
     AUTH_PROVIDER_GERRIT
+    """
+    OAuth 2.0 provider wizard. Users connect accounts on these providers, but
+    nobody signs in with them.
+    """
+    AUTH_PROVIDER_INFERENCE
 }
 
 extend type Mutation {

@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS batch_changes_closed_by_agent_cleanup_id_idx;

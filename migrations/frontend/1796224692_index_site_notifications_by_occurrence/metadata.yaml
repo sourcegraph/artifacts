@@ -1,0 +1,3 @@
+name: index_site_notifications_by_occurrence
+parents: [1796224691]
+createIndexConcurrently: true

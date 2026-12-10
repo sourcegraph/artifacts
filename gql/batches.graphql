@@ -300,6 +300,14 @@ A stable, user-actionable classification of a changeset reconciliation failure.
 """
 enum ChangesetFailureReason {
     """
+    The batch change agent was stopped before the changeset could finish.
+    """
+    AGENT_STOPPED
+    """
+    The publication is no longer covered by an approval.
+    """
+    GRANT_REVOKED
+    """
     The publish credential can access the repository but cannot push to it.
     """
     MISSING_WRITE_PERMISSION
@@ -2354,6 +2362,43 @@ extend type Mutation {
     ): BatchChangesCredential!
 
     """
+    Select an existing OAuth connection as its owner's Batch Changes credential
+    for that code host. Only the owner or an administrator may select it.
+    The connection retains the token; no new authorization or token copy is created.
+    This records a preference, not a guarantee of permission to publish to a repository.
+    Returns the existing credential unchanged when it already references this connection.
+    Returns ErrDuplicateCredential if a different credential exists for this code host.
+    Does not change publishing choices already saved on changesets.
+    """
+    createBatchChangesCredentialFromExternalAccount(externalAccount: ID!): BatchChangesCredential!
+
+    """
+    Connect an existing GitHub App as a Batch Changes credential for the GitHub instance the App is
+    registered on. The App must have the PUBLISH_CHANGESETS capability; otherwise an error with the
+    error code ErrGitHubAppMissingPermissions is returned, listing the missing permissions in its
+    missingPermissions extension. The App must also be installed somewhere (otherwise
+    ErrGitHubAppNotInstalled), and at least one installation must have accepted the permissions or
+    not have been synced yet (otherwise ErrGitHubAppInstallationsMissingPermissions, listing the
+    accounts whose owners have to accept them in its accounts extension). If a credential for that
+    code host already exists, an error with the error code ErrDuplicateCredential is returned. A site
+    credential cannot use an App that belongs to a user (created as a personal Batch Changes
+    credential) or to code review; that returns ErrGitHubAppNotSiteCredential.
+    🚨 SECURITY: A site credential requires site-admin. A user credential requires site-admin, or the
+    user themselves for a GitHub App they created from their Batch Changes settings; otherwise, and
+    when the App does not exist, ErrGitHubAppNotConnectable is returned.
+    """
+    createBatchChangesCredentialFromGitHubApp(
+        """
+        The user for which to create the credential. If null is provided, a site-wide credential is created.
+        """
+        user: ID
+        """
+        The GitHub App to use as the credential.
+        """
+        gitHubApp: ID!
+    ): BatchChangesCredential!
+
+    """
     Hard-deletes a given credential.
     """
     deleteBatchChangesCredential(batchChangesCredential: ID!): EmptyResponse!
@@ -3502,7 +3547,10 @@ type BatchSpecWorkspaceStep {
     cachedResultFound: Boolean!
 
     """
-    True, when the `if` condition evaluated that this step doesn't need to run.
+    True, when the step did not run: either the `if` condition evaluated that
+    this step doesn't need to run, or the step's cached result was used. When
+    `skipped` is true and `cachedResultFound` is false, the `if` condition
+    skipped the step.
     """
     skipped: Boolean!
 
@@ -3571,6 +3619,38 @@ type BatchSpecWorkspaceStep {
     The generated diff from this step. Null, if not yet finished.
     """
     diff: PreviewRepositoryComparison
+
+    """
+    Why the step result cannot be shown, when the step has a result but outputVariables, diffStat
+    and diff are null. Null otherwise. Only steps that ran on Executors v3 set it.
+    """
+    resultUnavailableReason: String
+
+    """
+    Links to download the stored output and result of the step. Empty for steps that did not run
+    on Executors v3, and for steps that have not finished.
+    """
+    outputDownloads: [BatchSpecWorkspaceStepOutputDownload!]!
+}
+
+"""
+A file of stored output of a step that ran on Executors v3.
+"""
+type BatchSpecWorkspaceStepOutputDownload {
+    """
+    The name of the file: "stdout", "stderr" or "result".
+    """
+    name: String!
+
+    """
+    The URL that downloads the file.
+    """
+    url: String!
+
+    """
+    The size of the file in bytes. Null, if unknown.
+    """
+    byteSize: BigInt
 }
 
 """
@@ -3636,6 +3716,10 @@ Why a changeset action of a batch change is currently refused.
 """
 enum ChangesetActionBlockedReason {
     """
+    The batch change agent was stopped by its owner or an administrator.
+    """
+    AGENT_STOPPED
+    """
     The subscription's quota does not cover the batch change's next merged changeset.
     """
     QUOTA_EXHAUSTED
@@ -3672,14 +3756,19 @@ null when the action is allowed.
 """
 type BatchChangeBlockedActions {
     """
-    Publishing changesets, including as drafts. Merging is never refused: the
-    changeset is already on the code host.
+    Publishing changesets, including as drafts.
     """
     changesetPublish: ChangesetActionBlock
     """
     Pushing changesets to the code host as branches only.
     """
     changesetPush: ChangesetActionBlock
+    "Merging changesets. Refused when the agent run is stopped."
+    changesetMerge: ChangesetActionBlock
+    "Enabling auto-merge for changesets. Refused when the agent run is stopped."
+    changesetAutoMerge: ChangesetActionBlock
+    "Commenting on changesets. Refused when the agent run is stopped."
+    changesetComment: ChangesetActionBlock
 }
 
 """
@@ -4710,7 +4799,7 @@ type BatchChangesCodeHost {
 
     """
     The configured auth providers that can be used to connect a Batch Changes
-    credential for this code host via OAuth. Only sign-in enabled providers whose
+    credential for this code host via OAuth. Only visible (not hidden) providers whose
     service matches this code host are included. A GitHub auth provider backed by
     a GitHub App is only included when that GitHub App is registered in Sourcegraph
     as a Batch Changes credential app (kind USER_CREDENTIAL or SITE_CREDENTIAL),
@@ -4794,6 +4883,20 @@ type BatchChangesCredential implements Node {
     expiresAt: DateTime
 
     """
+    The time at which the linked OAuth account was marked as having expired
+    credentials after authentication failed. Null when the account is in good
+    standing or the credential was not created via OAuth.
+    """
+    expiredAt: DateTime
+
+    """
+    A login URL that stores a fresh OAuth grant on this credential's linked
+    connection. Null unless the viewer owns an OAuth credential whose provider
+    can reconnect it. The caller should add a redirect parameter.
+    """
+    reconnectURL: String
+
+    """
     Whether the configured credential is a site credential, that is available globally.
     """
     isSiteCredential: Boolean!
@@ -4807,6 +4910,11 @@ type BatchChangesCredential implements Node {
     The OAuth client ID used to create this credential, if it was created via OAuth authentication.
     """
     oauthClientID: String
+
+    """
+    The exact external connection used by an OAuth publishing credential. Null for manual and site credentials.
+    """
+    externalAccountID: ID
 
     """
     If the credential is a GitHub app, this field contains the details of the GitHubApp.

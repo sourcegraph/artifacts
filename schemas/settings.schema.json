@@ -298,7 +298,7 @@
       }
     },
     "notifications.changesetReviewRequests.email.enabled": {
-      "description": "Whether to receive an email when a changeset requests your review. Has no effect when notification emails are turned off.",
+      "description": "Whether to receive an email when a changeset requests your review or a changeset comment mentions you. Has no effect when notification emails are turned off.",
       "type": "boolean",
       "default": true,
       "doNotSuggest": true,
@@ -307,7 +307,7 @@
       }
     },
     "notifications.changesetReviewRequests.slack.enabled": {
-      "description": "Whether to receive a Slack direct message when a changeset requests your review, if you linked a Slack account.",
+      "description": "Whether to receive a Slack direct message when a changeset requests your review or a changeset comment mentions you, if you linked a Slack account.",
       "type": "boolean",
       "default": true,
       "doNotSuggest": true,

@@ -26,7 +26,7 @@ extend type Site {
 The monthly active users of a site for one calendar month (UTC).
 
 A user becomes active the first time they make an authenticated request in the month,
-and stays active until the month ends. Service accounts are never counted.
+and stays active until the month ends. Service accounts are counted like other users.
 """
 type MonthlyActiveUsers {
     """
@@ -38,7 +38,9 @@ type MonthlyActiveUsers {
     """
     resetsAt: DateTime!
     """
-    The number of users active so far this month.
+    The number of users active so far this month. When a new license lowers the limit
+    mid-month, this can exceed the limit: only the users who became active first keep
+    their seats, but everyone stays counted as active.
     """
     count: Int!
     """
@@ -47,6 +49,13 @@ type MonthlyActiveUsers {
     instead of limiting them.
     """
     limit: Int
+    """
+    The number of users that were denied a seat this month because the limit was
+    reached and still do not have one within the current limit. Site administrators
+    always have access and are not recorded as denied. List them with
+    Site.users(deniedThisMonth: true).
+    """
+    deniedCount: Int!
 }
 
 """

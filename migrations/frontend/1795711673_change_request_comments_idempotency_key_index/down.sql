@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS change_request_comments_idempotency_key;

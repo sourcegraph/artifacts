@@ -44,6 +44,35 @@ extend type Mutation {
         userID: ID!
     ): EmptyResponse!
     """
+    Add permission for a single user to access several repositories, in one transaction.
+    Repositories the user already has explicit permission for are skipped. This operation
+    preserves existing permissions.
+    """
+    addRepositoryPermissionsForUser(
+        """
+        The repositories to add permission for.
+        """
+        repositories: [ID!]!
+        """
+        The user to add permission for.
+        """
+        userID: ID!
+    ): EmptyResponse!
+    """
+    Remove permission for a single user to access several repositories, in one transaction.
+    This operation preserves other existing permissions.
+    """
+    removeRepositoryPermissionsForUser(
+        """
+        The repositories to remove permission from.
+        """
+        repositories: [ID!]!
+        """
+        The user whose permission to remove.
+        """
+        userID: ID!
+    ): EmptyResponse!
+    """
     Set 'unrestricted' to true or false on a set of repositories. Repositories with
     'unrestricted' true will be visible to all users on the Sourcegraph instance.
     """
@@ -699,9 +728,14 @@ type PermissionsInfoRepositoryNode {
     """
     repository: Repository
     """
-    The reason why the current user has permission to access the repository.
+    The highest-priority reason why the user has access to the repository.
     """
-    reason: String!
+    reason: String! @deprecated(reason: "Use reasons instead.")
+    """
+    The reasons why the user has access to the repository.
+    A user may have multiple reasons (e.g., both explicit permissions and permissions sync).
+    """
+    reasons: [String!]!
     """
     The timestamp when the permission was last updated at.
     """

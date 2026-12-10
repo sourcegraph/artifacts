@@ -1,0 +1,63 @@
+extend type Mutation {
+    """
+    EXPERIMENTAL: Reports whether the viewer is looking at a page in one
+    browser session, and what they are doing there, and returns the users
+    looking at it or who looked at it in the last 4 hours: the viewer first,
+    then those looking at it, and the rest most recent first. Clients report
+    active about every 15 seconds while the page is visible, and inactive when
+    it is hidden or closed. A session stops counting 45 seconds after its last
+    active report.
+    """
+    reportPresence(input: ReportPresenceInput!): [PresenceViewer!]!
+}
+
+"""
+A presence report for one browser session of a page.
+"""
+input ReportPresenceInput {
+    """
+    The page, as "<scope>:<id>", such as "changerequests:<change request ID>"
+    or "agenticbatchchanges:<agent ID>". Each scope checks that the viewer may
+    see the page.
+    """
+    key: String!
+    """
+    A client-generated identifier of the browser session, such as one per tab,
+    so that a user stays present while any of their sessions is active. At
+    most 64 characters.
+    """
+    session: String!
+    """
+    Whether the session is looking at the page. False removes the session
+    immediately.
+    """
+    active: Boolean!
+    """
+    What the session is doing besides looking, from the activities its scope
+    allows, such as "reviewing" or "typing" on change requests. Only an active
+    session does anything.
+    """
+    activities: [String!]! = []
+}
+
+"""
+A user who is looking at, or recently looked at, a page.
+"""
+type PresenceViewer {
+    """
+    The user.
+    """
+    user: User!
+    """
+    Whether any of the user's sessions is looking at the page now.
+    """
+    active: Boolean!
+    """
+    What any of the user's sessions is doing on the page now.
+    """
+    activities: [String!]!
+    """
+    When the user last looked at the page.
+    """
+    lastViewedAt: DateTime!
+}

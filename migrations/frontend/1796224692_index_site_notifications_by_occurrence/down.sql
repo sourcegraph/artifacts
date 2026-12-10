@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS notifications_active_site_occurrence_idx;

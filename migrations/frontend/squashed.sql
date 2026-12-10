@@ -391,6 +391,61 @@ EXCEPTION WHEN others THEN
 END;
 $_$;
 
+CREATE FUNCTION func_batch_change_agent_access_grants_sync() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    grant_action text := CASE NEW.relation WHEN 'owner' THEN 'MANAGE' WHEN 'viewer' THEN 'READ' ELSE 'WRITE' END;
+    new_grant_id bigint;
+BEGIN
+    IF NEW.user_id IS NULL OR current_setting('batch_change_agents.legacy_grant_sync', true) = 'off' THEN
+        RETURN NULL;
+    END IF;
+
+    IF NEW.revoked_at IS NOT NULL THEN
+        IF TG_OP = 'INSERT' OR OLD.revoked_at IS NOT NULL THEN
+            RETURN NULL;
+        END IF;
+        -- A revoked collaborator grant expires, so the user stays a former collaborator.
+        -- Ownership supersedes any grant of the new owner.
+        IF NEW.relation = 'collaborator' AND NEW.user_id <> (SELECT owner_user_id FROM batch_change_agents WHERE id = NEW.agent_id) THEN
+            UPDATE resource_permissions
+            SET expires_at = LEAST(COALESCE(expires_at, NEW.revoked_at), NEW.revoked_at)
+            WHERE tenant_id = NEW.tenant_id AND resource_type = 'BATCH_CHANGE_AGENT' AND resource_id = NEW.agent_id
+                AND user_id = NEW.user_id AND action = grant_action;
+        ELSE
+            DELETE FROM resource_permissions
+            WHERE tenant_id = NEW.tenant_id AND resource_type = 'BATCH_CHANGE_AGENT' AND resource_id = NEW.agent_id
+                AND user_id = NEW.user_id AND action = grant_action;
+        END IF;
+        RETURN NULL;
+    END IF;
+
+    -- A new invitation is a new grant, not an extension of an expired one.
+    IF TG_OP = 'INSERT' AND NEW.relation = 'collaborator' THEN
+        DELETE FROM resource_permissions
+        WHERE tenant_id = NEW.tenant_id AND resource_type = 'BATCH_CHANGE_AGENT' AND resource_id = NEW.agent_id
+            AND user_id = NEW.user_id AND action = grant_action AND expires_at <= NOW();
+    END IF;
+
+    INSERT INTO resource_permissions (tenant_id, resource_type, resource_id, user_id, action, created_at, expires_at)
+    VALUES (NEW.tenant_id, 'BATCH_CHANGE_AGENT', NEW.agent_id, NEW.user_id, grant_action, NEW.created_at, NEW.expires_at)
+    ON CONFLICT (tenant_id, resource_type, resource_id, user_id, action) DO UPDATE SET expires_at = EXCLUDED.expires_at
+    RETURNING id INTO new_grant_id;
+
+    IF NEW.relation = 'collaborator' THEN
+        INSERT INTO batch_change_agent_grant_expiry_reminders (tenant_id, grant_id, reminded_for)
+        VALUES (NEW.tenant_id, new_grant_id, NEW.expiry_reminded_for)
+        ON CONFLICT (tenant_id, grant_id) DO UPDATE SET reminded_for = EXCLUDED.reminded_for;
+    ELSIF NEW.provenance = 'creation' THEN
+        UPDATE batch_change_agents SET creator_user_id = COALESCE(creator_user_id, NEW.user_id) WHERE id = NEW.agent_id;
+    ELSIF NEW.relation = 'owner' THEN
+        UPDATE batch_change_agents SET handed_over_at = COALESCE(handed_over_at, NEW.created_at) WHERE id = NEW.agent_id;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
 CREATE FUNCTION func_codeintel_destination_deleted_uploads() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -1383,6 +1438,21 @@ CREATE TABLE aggregated_user_statistics (
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL
 );
 
+CREATE TABLE aggregated_user_statistics_refresh_states (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    last_started_at timestamp with time zone NOT NULL
+);
+
+CREATE SEQUENCE aggregated_user_statistics_refresh_states_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE aggregated_user_statistics_refresh_states_id_seq OWNED BY aggregated_user_statistics_refresh_states.id;
+
 CREATE TABLE assigned_owners (
     id integer NOT NULL,
     owner_user_id integer NOT NULL,
@@ -1459,6 +1529,7 @@ CREATE TABLE batch_change_agent_access_grants (
     revoked_at timestamp with time zone,
     revoked_by_user_id integer,
     provenance text NOT NULL,
+    expiry_reminded_for timestamp with time zone,
     CONSTRAINT batch_change_agent_access_grants_provenance_check CHECK ((provenance = ANY (ARRAY['creation'::text, 'handover'::text, 'invite'::text]))),
     CONSTRAINT batch_change_agent_access_grants_relation_check CHECK ((relation = ANY (ARRAY['owner'::text, 'viewer'::text, 'collaborator'::text])))
 );
@@ -1492,6 +1563,38 @@ CREATE SEQUENCE batch_change_agent_action_receipts_id_seq
 
 ALTER SEQUENCE batch_change_agent_action_receipts_id_seq OWNED BY batch_change_agent_action_receipts.id;
 
+CREATE TABLE batch_change_agent_cleanup_jobs (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    agent_id integer NOT NULL,
+    lifecycle_revision bigint NOT NULL,
+    requested_by_user_id integer,
+    state text DEFAULT 'queued'::text NOT NULL,
+    queued_at timestamp with time zone DEFAULT now() NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    process_after timestamp with time zone,
+    num_resets integer DEFAULT 0 NOT NULL,
+    num_failures integer DEFAULT 0 NOT NULL,
+    last_heartbeat_at timestamp with time zone,
+    execution_logs json[],
+    worker_hostname text DEFAULT ''::text NOT NULL,
+    failure_message text,
+    cancel boolean DEFAULT false NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+COMMENT ON TABLE batch_change_agent_cleanup_jobs IS 'Durable lifecycle cleanup intent: cancel and drain work and close all associated open/draft changesets. completed means effects are confirmed settled, not merely enqueued. Retain operations referenced by closure provenance.';
+
+CREATE SEQUENCE batch_change_agent_cleanup_jobs_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE batch_change_agent_cleanup_jobs_id_seq OWNED BY batch_change_agent_cleanup_jobs.id;
+
 CREATE TABLE batch_change_agent_deepsearch_conversation_mappings (
     id integer NOT NULL,
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
@@ -1509,6 +1612,12 @@ CREATE SEQUENCE batch_change_agent_deepsearch_conversation_mappings_id_seq
     CACHE 1;
 
 ALTER SEQUENCE batch_change_agent_deepsearch_conversation_mappings_id_seq OWNED BY batch_change_agent_deepsearch_conversation_mappings.id;
+
+CREATE TABLE batch_change_agent_grant_expiry_reminders (
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    grant_id bigint NOT NULL,
+    reminded_for timestamp with time zone
+);
 
 CREATE TABLE batch_change_agent_inbox_cursors (
     id bigint NOT NULL,
@@ -1606,6 +1715,30 @@ CREATE SEQUENCE batch_change_agent_metered_changesets_id_seq
 
 ALTER SEQUENCE batch_change_agent_metered_changesets_id_seq OWNED BY batch_change_agent_metered_changesets.id;
 
+CREATE TABLE batch_change_agent_pending_inputs (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    thread_id integer NOT NULL,
+    target_entry_id bigint NOT NULL,
+    author_user_id integer NOT NULL,
+    client_id text NOT NULL,
+    text text NOT NULL,
+    state text DEFAULT 'pending'::text NOT NULL,
+    recorded_entry_id bigint,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT batch_change_agent_pending_inputs_recorded_entry_check CHECK (((state = 'recorded'::text) = (recorded_entry_id IS NOT NULL))),
+    CONSTRAINT batch_change_agent_pending_inputs_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'recorded'::text, 'withdrawn'::text, 'returned'::text])))
+);
+
+CREATE SEQUENCE batch_change_agent_pending_inputs_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE batch_change_agent_pending_inputs_id_seq OWNED BY batch_change_agent_pending_inputs.id;
+
 CREATE TABLE batch_change_agent_publication_grants (
     id bigint NOT NULL,
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
@@ -1627,6 +1760,28 @@ CREATE SEQUENCE batch_change_agent_publication_grants_id_seq
     CACHE 1;
 
 ALTER SEQUENCE batch_change_agent_publication_grants_id_seq OWNED BY batch_change_agent_publication_grants.id;
+
+CREATE TABLE batch_change_agent_queued_messages (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    thread_id integer NOT NULL,
+    author_user_id integer NOT NULL,
+    text text NOT NULL,
+    content jsonb DEFAULT '[]'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+COMMENT ON TABLE batch_change_agent_queued_messages IS 'User messages waiting for a busy agent thread. The oldest one becomes a transcript entry when the thread goes idle.';
+
+CREATE SEQUENCE batch_change_agent_queued_messages_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE batch_change_agent_queued_messages_id_seq OWNED BY batch_change_agent_queued_messages.id;
 
 CREATE TABLE batch_change_agent_refusals (
     id bigint NOT NULL,
@@ -1716,7 +1871,7 @@ CREATE TABLE batch_change_agent_thread_entries (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT batch_change_agent_thread_entries_compaction_cutoff_check CHECK ((((kind = 'compaction'::text) AND (compacted_through_entry_id IS NOT NULL)) OR ((kind <> 'compaction'::text) AND (compacted_through_entry_id IS NULL)))),
     CONSTRAINT batch_change_agent_thread_entries_group_id_check CHECK ((group_id > 0)),
-    CONSTRAINT batch_change_agent_thread_entries_kind_check CHECK ((kind = ANY (ARRAY['user_message'::text, 'thinking'::text, 'assistant_text'::text, 'tool_call'::text, 'tool_result'::text, 'compaction'::text, 'error'::text]))),
+    CONSTRAINT batch_change_agent_thread_entries_kind_check CHECK ((kind = ANY (ARRAY['user_message'::text, 'user_steer'::text, 'thinking'::text, 'assistant_text'::text, 'tool_call'::text, 'tool_result'::text, 'compaction'::text, 'error'::text]))),
     CONSTRAINT batch_change_agent_thread_entries_sequence_check CHECK ((sequence > 0))
 );
 
@@ -1866,6 +2021,13 @@ CREATE TABLE batch_change_agents (
     visible_hash text DEFAULT ''::text NOT NULL,
     close_requested_at timestamp with time zone,
     start_request_user_id integer,
+    stop_cleanup_requested_at timestamp with time zone,
+    creator_user_id integer,
+    handed_over_at timestamp with time zone,
+    lifecycle_state text DEFAULT 'in_progress'::text NOT NULL,
+    lifecycle_changed_at timestamp with time zone,
+    lifecycle_changed_by_user_id integer,
+    lifecycle_revision bigint DEFAULT 0 NOT NULL,
     CONSTRAINT batch_change_agents_run_mode_check CHECK ((run_mode = ANY (ARRAY['attended'::text, 'unattended'::text]))),
     CONSTRAINT batch_change_agents_stopped_by_check CHECK ((stopped_by = ANY (ARRAY['owner'::text, 'admin'::text])))
 );
@@ -1908,6 +2070,16 @@ COMMENT ON COLUMN batch_change_agents.close_requested_at IS 'First request to cl
 
 COMMENT ON COLUMN batch_change_agents.start_request_user_id IS 'Original creator of a keyed Start. Ownership transfers do not change this request namespace.';
 
+COMMENT ON COLUMN batch_change_agents.stop_cleanup_requested_at IS 'Most recent stop cleanup attempt, refreshed on every stop request including retries.';
+
+COMMENT ON COLUMN batch_change_agents.creator_user_id IS 'User who created the agent. Ownership transfers do not change it.';
+
+COMMENT ON COLUMN batch_change_agents.handed_over_at IS 'When the agent was first handed over to another owner.';
+
+COMMENT ON COLUMN batch_change_agents.lifecycle_state IS 'Human-declared lifecycle: in_progress, completed, or archived. Independent of observed activity, stopped_at, and deleted_at.';
+
+COMMENT ON COLUMN batch_change_agents.lifecycle_revision IS 'Monotonic revision for optimistic concurrency on lifecycle declarations. Zero with NULL actor/time means no declaration has been made.';
+
 CREATE SEQUENCE batch_change_agents_id_seq
     AS integer
     START WITH 1
@@ -1933,10 +2105,16 @@ CREATE TABLE batch_changes (
     last_applied_at timestamp with time zone,
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
     agent_id integer,
+    last_agent_publish_bulk_group text,
+    closed_by_agent_cleanup_id bigint,
     CONSTRAINT batch_change_name_is_valid CHECK ((name ~ '^[\w.-]+$'::text)),
     CONSTRAINT batch_changes_has_1_namespace CHECK (((namespace_user_id IS NULL) <> (namespace_org_id IS NULL))),
     CONSTRAINT batch_changes_name_not_blank CHECK ((name <> ''::text))
 );
+
+COMMENT ON COLUMN batch_changes.last_agent_publish_bulk_group IS '`changeset_jobs.bulk_group` of the last agent publish that created jobs; NULL if none since the column was added.';
+
+COMMENT ON COLUMN batch_changes.closed_by_agent_cleanup_id IS 'Cleanup operation that closed this batch change. Independent close/reopen operations must clear this marker before lifecycle Restore is enabled. Does not authorize reopening code-host changesets.';
 
 CREATE TABLE batch_changes_coding_agent_entitlement_usage (
     user_id integer NOT NULL,
@@ -1956,6 +2134,29 @@ CREATE SEQUENCE batch_changes_coding_agent_entitlement_usage_id_seq
     CACHE 1;
 
 ALTER SEQUENCE batch_changes_coding_agent_entitlement_usage_id_seq OWNED BY batch_changes_coding_agent_entitlement_usage.id;
+
+CREATE TABLE batch_changes_execd_step_cache_entries (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    user_id integer NOT NULL,
+    key text NOT NULL,
+    result_object_key text NOT NULL,
+    result_bytes bigint NOT NULL,
+    version integer NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_used_at timestamp with time zone
+);
+
+COMMENT ON TABLE batch_changes_execd_step_cache_entries IS 'Cached step results of batch specs in the execd format. Each row names the object that holds the redacted result.';
+
+CREATE SEQUENCE batch_changes_execd_step_cache_entries_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE batch_changes_execd_step_cache_entries_id_seq OWNED BY batch_changes_execd_step_cache_entries.id;
 
 CREATE SEQUENCE batch_changes_id_seq
     START WITH 1
@@ -2154,12 +2355,17 @@ CREATE TABLE batch_spec_workspace_execution_jobs (
     changeset_hook_job_id bigint,
     initiated_by text,
     execution_backend text DEFAULT 'executor'::text NOT NULL,
-    CONSTRAINT batch_spec_workspace_execution_jobs_initiated_by_check CHECK ((initiated_by = ANY (ARRAY['user'::text, 'agent'::text])))
+    output_format text DEFAULT 'inline'::text NOT NULL,
+    output_attempt uuid,
+    CONSTRAINT batch_spec_workspace_execution_jobs_initiated_by_check CHECK ((initiated_by = ANY (ARRAY['user'::text, 'agent'::text]))),
+    CONSTRAINT batch_spec_workspace_execution_jobs_output_format_check CHECK ((output_format = ANY (ARRAY['inline'::text, 'execd'::text])))
 );
 
 COMMENT ON COLUMN batch_spec_workspace_execution_jobs.changeset_hook_job_id IS 'Deprecated read-compatible column retained for mixed-version rollouts; new non-null values are rejected. Drop after Sourcegraph 8.0.';
 
 COMMENT ON COLUMN batch_spec_workspace_execution_jobs.execution_backend IS 'Execution backend selected at enqueue time: executor or execd.';
+
+COMMENT ON COLUMN batch_spec_workspace_execution_jobs.output_attempt IS 'Current execd output attempt. Only this attempt can record steps of the job.';
 
 CREATE TABLE batch_spec_workspace_execution_last_dequeues (
     user_id integer NOT NULL,
@@ -2205,7 +2411,8 @@ CREATE VIEW batch_spec_workspace_execution_jobs_with_rank WITH (security_invoker
     j.tenant_id,
     j.changeset_hook_job_id,
     j.initiated_by,
-    j.execution_backend
+    j.execution_backend,
+    j.output_format
    FROM (batch_spec_workspace_execution_jobs j
      LEFT JOIN batch_spec_workspace_execution_queue q ON ((j.id = q.id)));
 
@@ -2233,7 +2440,8 @@ CREATE VIEW batch_spec_workspace_execution_execd_jobs WITH (security_invoker='tr
     tenant_id,
     changeset_hook_job_id,
     initiated_by,
-    execution_backend
+    execution_backend,
+    output_format
    FROM batch_spec_workspace_execution_jobs_with_rank
   WHERE (execution_backend = 'execd'::text);
 
@@ -2261,9 +2469,52 @@ CREATE VIEW batch_spec_workspace_execution_executor_jobs WITH (security_invoker=
     tenant_id,
     changeset_hook_job_id,
     initiated_by,
-    execution_backend
+    execution_backend,
+    output_format
    FROM batch_spec_workspace_execution_jobs_with_rank
   WHERE (execution_backend = 'executor'::text);
+
+CREATE TABLE batch_spec_workspace_execution_job_steps (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    job_id bigint NOT NULL,
+    output_attempt uuid NOT NULL,
+    step_index integer NOT NULL,
+    skipped boolean DEFAULT false NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    exit_code integer,
+    failure_message text,
+    environment jsonb,
+    object_prefix text NOT NULL,
+    stdout_bytes bigint,
+    stderr_bytes bigint,
+    index_bytes bigint,
+    cache_key text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    result_bytes bigint
+);
+
+COMMENT ON TABLE batch_spec_workspace_execution_job_steps IS 'Redacted step metadata of execd jobs, one row per step of an output attempt. Output is in objects under object_prefix.';
+
+COMMENT ON COLUMN batch_spec_workspace_execution_job_steps.environment IS 'Redacted environment of the step. NULL when the worker did not record it.';
+
+COMMENT ON COLUMN batch_spec_workspace_execution_job_steps.object_prefix IS 'Object key prefix of the step output, written before any upload.';
+
+COMMENT ON COLUMN batch_spec_workspace_execution_job_steps.stdout_bytes IS 'Size of the redacted stdout object. NULL when it was not uploaded.';
+
+COMMENT ON COLUMN batch_spec_workspace_execution_job_steps.cache_key IS 'Key of the step''s entry in batch_changes_execd_step_cache_entries. NULL when the step has no result.';
+
+COMMENT ON COLUMN batch_spec_workspace_execution_job_steps.result_bytes IS 'Size of the redacted result object. NULL when it was not uploaded or its size is unknown.';
+
+CREATE SEQUENCE batch_spec_workspace_execution_job_steps_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE batch_spec_workspace_execution_job_steps_id_seq OWNED BY batch_spec_workspace_execution_job_steps.id;
 
 CREATE SEQUENCE batch_spec_workspace_execution_jobs_id_seq
     START WITH 1
@@ -2315,8 +2566,12 @@ CREATE TABLE batch_spec_workspaces (
     skipped boolean DEFAULT false NOT NULL,
     cached_result_found boolean DEFAULT false NOT NULL,
     step_cache_results jsonb DEFAULT '{}'::jsonb NOT NULL,
-    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    execd_cached_step_index integer,
+    execd_cached_step_key text
 );
+
+COMMENT ON COLUMN batch_spec_workspaces.execd_cached_step_key IS 'Cache key of the latest cached step in batch_changes_execd_step_cache_entries, for specs in the execd format. NULL when no step is cached.';
 
 CREATE SEQUENCE batch_spec_workspaces_id_seq
     START WITH 1
@@ -2343,7 +2598,9 @@ CREATE TABLE batch_specs (
     no_cache boolean DEFAULT false NOT NULL,
     batch_change_id bigint,
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
-    CONSTRAINT batch_specs_has_1_namespace CHECK (((namespace_user_id IS NULL) <> (namespace_org_id IS NULL)))
+    resolution_execution_format text,
+    CONSTRAINT batch_specs_has_1_namespace CHECK (((namespace_user_id IS NULL) <> (namespace_org_id IS NULL))),
+    CONSTRAINT batch_specs_resolution_execution_format_check CHECK (((resolution_execution_format IS NULL) OR (resolution_execution_format = ANY (ARRAY['inline'::text, 'execd'::text]))))
 );
 
 CREATE SEQUENCE batch_specs_id_seq
@@ -2555,26 +2812,6 @@ CREATE SEQUENCE change_request_analysis_jobs_id_seq
 
 ALTER SEQUENCE change_request_analysis_jobs_id_seq OWNED BY change_request_analysis_jobs.id;
 
-CREATE TABLE change_request_chat_messages (
-    id bigint NOT NULL,
-    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
-    change_request_id bigint NOT NULL,
-    author_user_id integer,
-    body text NOT NULL,
-    head_oid text NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    edited_at timestamp with time zone
-);
-
-CREATE SEQUENCE change_request_chat_messages_id_seq
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-ALTER SEQUENCE change_request_chat_messages_id_seq OWNED BY change_request_chat_messages.id;
-
 CREATE TABLE change_request_ci (
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
     change_request_id bigint NOT NULL,
@@ -2584,6 +2821,137 @@ CREATE TABLE change_request_ci (
     sync_state text DEFAULT 'PENDING'::text NOT NULL,
     synced_at timestamp with time zone
 );
+
+CREATE TABLE change_request_comment_push_jobs (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    comment_id bigint NOT NULL,
+    state text DEFAULT 'queued'::text NOT NULL,
+    queued_at timestamp with time zone DEFAULT now() NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    process_after timestamp with time zone,
+    num_resets integer DEFAULT 0 NOT NULL,
+    num_failures integer DEFAULT 0 NOT NULL,
+    last_heartbeat_at timestamp with time zone,
+    execution_logs json[],
+    worker_hostname text DEFAULT ''::text NOT NULL,
+    failure_message text,
+    cancel boolean DEFAULT false NOT NULL
+);
+
+CREATE SEQUENCE change_request_comment_push_jobs_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE change_request_comment_push_jobs_id_seq OWNED BY change_request_comment_push_jobs.id;
+
+CREATE TABLE change_request_comment_reactions (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    comment_id bigint NOT NULL,
+    user_id integer,
+    emoji text NOT NULL,
+    author_login text,
+    author_account_id text,
+    sync_state text DEFAULT 'local'::text NOT NULL,
+    deleted_at timestamp with time zone,
+    CONSTRAINT change_request_comment_reactions_reactor_check CHECK (((user_id IS NULL) <> (author_account_id IS NULL))),
+    CONSTRAINT change_request_comment_reactions_sync_state_check CHECK ((sync_state = ANY (ARRAY['local'::text, 'pending'::text, 'synced'::text])))
+);
+
+COMMENT ON COLUMN change_request_comment_reactions.user_id IS 'The Sourcegraph user who reacted, for a reaction that the code host does not have yet or refused, or NULL for a code-host account''s reaction.';
+
+COMMENT ON COLUMN change_request_comment_reactions.emoji IS 'The emoji as a Unicode string, one of the reactions that Sourcegraph offers.';
+
+COMMENT ON COLUMN change_request_comment_reactions.author_account_id IS 'The code-host account that reacted, for a reaction that the code host has.';
+
+CREATE SEQUENCE change_request_comment_reactions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE change_request_comment_reactions_id_seq OWNED BY change_request_comment_reactions.id;
+
+CREATE TABLE change_request_comment_threads (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    change_request_id bigint NOT NULL,
+    kind text NOT NULL,
+    path text DEFAULT ''::text NOT NULL,
+    start_side text,
+    start_line integer,
+    end_side text,
+    end_line integer,
+    resolved boolean DEFAULT false NOT NULL,
+    outdated boolean DEFAULT false NOT NULL,
+    review_state text DEFAULT ''::text NOT NULL,
+    review_commit_sha text DEFAULT ''::text NOT NULL,
+    original_context jsonb,
+    remote_node_id text,
+    created_at timestamp with time zone NOT NULL,
+    deleted_at timestamp with time zone,
+    head_sha text,
+    CONSTRAINT change_request_comment_threads_kind_check CHECK ((kind = ANY (ARRAY['GENERAL'::text, 'REVIEW'::text, 'FILE'::text, 'LINE'::text]))),
+    CONSTRAINT change_request_comment_threads_range_check CHECK ((((start_side IS NULL) AND (start_line IS NULL) AND (end_side IS NULL) AND (end_line IS NULL)) OR ((start_side = ANY (ARRAY['base'::text, 'head'::text])) AND (end_side = ANY (ARRAY['base'::text, 'head'::text])) AND (start_line > 0) AND (end_line > 0))))
+);
+
+COMMENT ON COLUMN change_request_comment_threads.remote_node_id IS 'The code host''s ID of a line or file thread, which replies need. NULL for PR-level comments and review summaries, which have no thread on the code host.';
+
+CREATE SEQUENCE change_request_comment_threads_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE change_request_comment_threads_id_seq OWNED BY change_request_comment_threads.id;
+
+CREATE TABLE change_request_comments (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    change_request_id bigint NOT NULL,
+    thread_id bigint NOT NULL,
+    author_login text,
+    author_account_id text,
+    body text NOT NULL,
+    external_url text DEFAULT ''::text NOT NULL,
+    remote_type text,
+    remote_node_id text,
+    remote_full_database_id bigint,
+    synced_hash bytea,
+    sync_state text DEFAULT 'synced'::text NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    updated_at timestamp with time zone NOT NULL,
+    deleted_at timestamp with time zone,
+    deleted_by text,
+    author_user_id integer,
+    sync_error text,
+    idempotency_key text,
+    CONSTRAINT change_request_comments_deleted_by_check CHECK ((((deleted_at IS NULL) = (deleted_by IS NULL)) AND (deleted_by = ANY (ARRAY['remote'::text, 'local'::text])))),
+    CONSTRAINT change_request_comments_remote_type_check CHECK ((remote_type = ANY (ARRAY['review_comment'::text, 'issue_comment'::text, 'review'::text]))),
+    CONSTRAINT change_request_comments_sync_state_check CHECK ((sync_state = ANY (ARRAY['synced'::text, 'pending'::text, 'failed'::text])))
+);
+
+COMMENT ON COLUMN change_request_comments.synced_hash IS 'SHA-256 of the body, with normalized line endings, that Sourcegraph and the code host last agreed on.';
+
+COMMENT ON COLUMN change_request_comments.deleted_by IS 'Whether the comment was deleted on the code host (remote) or in Sourcegraph (local). Only remote deletions are undone when the code host returns the comment again.';
+
+COMMENT ON COLUMN change_request_comments.sync_error IS 'Why pushing the comment to the code host failed, while sync_state is failed.';
+
+CREATE SEQUENCE change_request_comments_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE change_request_comments_id_seq OWNED BY change_request_comments.id;
 
 CREATE TABLE change_request_deepsearch_conversations (
     id bigint NOT NULL,
@@ -2603,6 +2971,26 @@ CREATE SEQUENCE change_request_deepsearch_conversations_id_seq
 
 ALTER SEQUENCE change_request_deepsearch_conversations_id_seq OWNED BY change_request_deepsearch_conversations.id;
 
+CREATE TABLE change_request_discussion_reads (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    change_request_id bigint NOT NULL,
+    user_id integer NOT NULL,
+    last_read_comment_id bigint NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+COMMENT ON COLUMN change_request_discussion_reads.last_read_comment_id IS 'Row ID in change_request_comments of the newest comment the user has seen. Row IDs follow the order in which Sourcegraph stored the comments, not their code-host timestamps.';
+
+CREATE SEQUENCE change_request_discussion_reads_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE change_request_discussion_reads_id_seq OWNED BY change_request_discussion_reads.id;
+
 CREATE TABLE change_request_file_groupings (
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
     change_request_id bigint NOT NULL,
@@ -2611,6 +2999,61 @@ CREATE TABLE change_request_file_groupings (
     files jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL
 );
+
+CREATE TABLE change_request_label_names (
+    id integer NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    name text NOT NULL,
+    name_lower text GENERATED ALWAYS AS (lower(name)) STORED
+);
+
+COMMENT ON COLUMN change_request_label_names.name IS 'The spelling the name was first seen with. Repository labels keep each repository''s spelling.';
+
+CREATE SEQUENCE change_request_label_names_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE change_request_label_names_id_seq OWNED BY change_request_label_names.id;
+
+CREATE TABLE change_request_labels (
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    change_request_id bigint NOT NULL,
+    label_id integer NOT NULL
+);
+
+CREATE TABLE change_request_mention_notification_jobs (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    change_request_id bigint NOT NULL,
+    comment_id bigint NOT NULL,
+    mentioned_user_id integer NOT NULL,
+    slack_message_sent_at timestamp with time zone,
+    state text DEFAULT 'queued'::text NOT NULL,
+    queued_at timestamp with time zone DEFAULT now() NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    process_after timestamp with time zone,
+    num_resets integer DEFAULT 0 NOT NULL,
+    num_failures integer DEFAULT 0 NOT NULL,
+    last_heartbeat_at timestamp with time zone,
+    execution_logs json[],
+    worker_hostname text DEFAULT ''::text NOT NULL,
+    failure_message text,
+    cancel boolean DEFAULT false NOT NULL
+);
+
+CREATE SEQUENCE change_request_mention_notification_jobs_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE change_request_mention_notification_jobs_id_seq OWNED BY change_request_mention_notification_jobs.id;
 
 CREATE TABLE change_request_reports (
     id bigint NOT NULL,
@@ -2637,7 +3080,8 @@ CREATE TABLE change_request_reports (
     execution_logs json[],
     worker_hostname text DEFAULT ''::text NOT NULL,
     failure_message text,
-    cancel boolean DEFAULT false NOT NULL
+    cancel boolean DEFAULT false NOT NULL,
+    parent_report_id bigint
 );
 
 CREATE SEQUENCE change_request_reports_id_seq
@@ -2648,6 +3092,28 @@ CREATE SEQUENCE change_request_reports_id_seq
     CACHE 1;
 
 ALTER SEQUENCE change_request_reports_id_seq OWNED BY change_request_reports.id;
+
+CREATE TABLE change_request_repository_labels (
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    external_service_type text NOT NULL,
+    code_host_url text NOT NULL,
+    external_repository_id text NOT NULL,
+    label_id integer NOT NULL,
+    repo_id integer,
+    name text NOT NULL,
+    color text,
+    description text,
+    external_id text,
+    last_seen_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+COMMENT ON COLUMN change_request_repository_labels.repo_id IS 'The Sourcegraph repository, which enforces repository permissions on suggestions. Copied from the latest synchronized change request of the repository.';
+
+COMMENT ON COLUMN change_request_repository_labels.name IS 'The label''s spelling in this repository.';
+
+COMMENT ON COLUMN change_request_repository_labels.color IS 'Lowercase #rrggbb color, or NULL if the code host has none.';
+
+COMMENT ON COLUMN change_request_repository_labels.external_id IS 'The code host''s ID of the label, which survives renames.';
 
 CREATE TABLE change_request_requested_teams (
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
@@ -2678,12 +3144,15 @@ CREATE TABLE change_request_review_notification_jobs (
     slack_channel_id text,
     slack_message_ts text,
     slack_message_status text,
+    nudge boolean DEFAULT false NOT NULL,
     CONSTRAINT change_request_review_notification_jobs_reviewer_check CHECK (((reviewer_external_id IS NULL) <> (team_id IS NULL)))
 );
 
 COMMENT ON TABLE change_request_review_notification_jobs IS 'Queues notifications about review requests, and records the Slack message that each reviewer job sent. Jobs that sent a message are kept until their change request is merged, so that the message can be updated.';
 
 COMMENT ON COLUMN change_request_review_notification_jobs.slack_message_status IS 'The change request status that the Slack message shows: requested, approved, merged or closed. NULL if unknown.';
+
+COMMENT ON COLUMN change_request_review_notification_jobs.nudge IS 'Whether the change request''s author nudged the reviewer to review, rather than the review being requested.';
 
 CREATE SEQUENCE change_request_review_notification_jobs_id_seq
     START WITH 1
@@ -2714,6 +3183,26 @@ CREATE TABLE change_request_review_threads (
     node_id text,
     CONSTRAINT change_request_review_threads_range_check CHECK ((((start_side IS NULL) AND (start_line IS NULL) AND (end_side IS NULL) AND (end_line IS NULL)) OR ((start_side = ANY (ARRAY['base'::text, 'head'::text])) AND (end_side = ANY (ARRAY['base'::text, 'head'::text])) AND (start_line > 0) AND (end_line > 0))))
 );
+
+CREATE TABLE change_request_reviewers (
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    change_request_id bigint NOT NULL,
+    account_external_id text NOT NULL,
+    login text NOT NULL,
+    node_id text,
+    avatar_url text,
+    requested boolean DEFAULT false NOT NULL,
+    review_state text,
+    review_body text,
+    review_commit_sha text,
+    reviewed_at timestamp with time zone,
+    email text,
+    CONSTRAINT change_request_reviewers_check CHECK ((requested OR (review_state IS NOT NULL)))
+);
+
+COMMENT ON COLUMN change_request_reviewers.requested IS 'Whether the code host currently requests a review from the account. A re-requested reviewer keeps their earlier review.';
+
+COMMENT ON COLUMN change_request_reviewers.review_state IS 'The state of the account''s latest approving or change-requesting review: APPROVED or CHANGES_REQUESTED. NULL if the account has none.';
 
 CREATE TABLE change_request_search_index (
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
@@ -2819,7 +3308,8 @@ CREATE TABLE change_request_teams (
     external_id text NOT NULL,
     organization_external_id text NOT NULL,
     organization_login text NOT NULL,
-    slug text NOT NULL
+    slug text NOT NULL,
+    node_id text DEFAULT ''::text NOT NULL
 );
 
 CREATE SEQUENCE change_request_teams_id_seq
@@ -2871,6 +3361,7 @@ CREATE TABLE change_requests (
     repo_id integer,
     discussions_synced_at timestamp with time zone,
     external_node_id text,
+    comments_merged_at timestamp with time zone,
     CONSTRAINT change_requests_stack_check CHECK ((((stack_id IS NULL) = (stack_position IS NULL)) AND ((stack_position IS NULL) OR (stack_position > 0))))
 );
 
@@ -2961,8 +3452,91 @@ CREATE TABLE changeset_hook_event_jobs (
     last_heartbeat_at timestamp with time zone,
     execution_logs json[],
     worker_hostname text DEFAULT ''::text NOT NULL,
-    cancel boolean DEFAULT false NOT NULL
+    cancel boolean DEFAULT false NOT NULL,
+    execution_backend text DEFAULT 'executor'::text NOT NULL,
+    output_format text DEFAULT 'inline'::text NOT NULL,
+    output_attempt uuid
 );
+
+CREATE VIEW changeset_hook_event_execd_jobs WITH (security_invoker='true') AS
+ SELECT id,
+    tenant_id,
+    changeset_hook_event_id,
+    state,
+    failure_message,
+    queued_at,
+    started_at,
+    finished_at,
+    process_after,
+    num_resets,
+    num_failures,
+    last_heartbeat_at,
+    execution_logs,
+    worker_hostname,
+    cancel,
+    execution_backend,
+    output_format,
+    output_attempt
+   FROM changeset_hook_event_jobs
+  WHERE (execution_backend = 'execd'::text);
+
+CREATE VIEW changeset_hook_event_executor_jobs WITH (security_invoker='true') AS
+ SELECT id,
+    tenant_id,
+    changeset_hook_event_id,
+    state,
+    failure_message,
+    queued_at,
+    started_at,
+    finished_at,
+    process_after,
+    num_resets,
+    num_failures,
+    last_heartbeat_at,
+    execution_logs,
+    worker_hostname,
+    cancel,
+    execution_backend,
+    output_format,
+    output_attempt
+   FROM changeset_hook_event_jobs
+  WHERE (execution_backend = 'executor'::text);
+
+CREATE TABLE changeset_hook_event_job_steps (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    job_id bigint NOT NULL,
+    output_attempt uuid NOT NULL,
+    step_index integer NOT NULL,
+    skipped boolean DEFAULT false NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    exit_code integer,
+    failure_message text,
+    environment jsonb,
+    object_prefix text NOT NULL,
+    stdout_bytes bigint,
+    stderr_bytes bigint,
+    index_bytes bigint,
+    result_bytes bigint,
+    cache_key text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+COMMENT ON TABLE changeset_hook_event_job_steps IS 'Redacted hook step metadata. Output and results are objects under object_prefix.';
+
+COMMENT ON COLUMN changeset_hook_event_job_steps.result_bytes IS 'Size of the uploaded result, or NULL when there is no result. Hook results are not cached.';
+
+COMMENT ON COLUMN changeset_hook_event_job_steps.cache_key IS 'Always NULL for hooks. Retained for shared step storage queries.';
+
+CREATE SEQUENCE changeset_hook_event_job_steps_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE changeset_hook_event_job_steps_id_seq OWNED BY changeset_hook_event_job_steps.id;
 
 CREATE SEQUENCE changeset_hook_event_jobs_id_seq
     START WITH 1
@@ -3796,6 +4370,97 @@ CREATE SEQUENCE codeintel_destination_write_jobs_id_seq
     CACHE 1;
 
 ALTER SEQUENCE codeintel_destination_write_jobs_id_seq OWNED BY codeintel_destination_write_jobs.id;
+
+CREATE TABLE codeintel_indexing_agent_run_steps (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    run_id bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    tool text,
+    summary text NOT NULL,
+    index_job_id integer
+);
+
+COMMENT ON TABLE codeintel_indexing_agent_run_steps IS 'Append-only record of the steps an agent run took (tool calls and their results) for display in the admin UI; not the raw model transcript. One row per step rather than a JSONB array on the run so appending never rewrites the whole transcript.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_run_steps.tool IS 'The tool the agent called, or NULL for the run''s own bookkeeping lines.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_run_steps.summary IS 'A short human-readable description of the step and its result.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_run_steps.index_job_id IS 'The lsif_indexes row this step executed, if any. Not a foreign key: index jobs are deleted on their own schedule.';
+
+CREATE SEQUENCE codeintel_indexing_agent_run_steps_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE codeintel_indexing_agent_run_steps_id_seq OWNED BY codeintel_indexing_agent_run_steps.id;
+
+CREATE TABLE codeintel_indexing_agent_runs (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    repository_id integer NOT NULL,
+    commit text,
+    triggered_by_user_id integer,
+    agent_version integer,
+    model text,
+    outcome text,
+    summary text,
+    intervention_kind text,
+    intervention_details text,
+    needed_secrets text[] DEFAULT '{}'::text[] NOT NULL,
+    saved_configuration text,
+    index_attempts integer DEFAULT 0 NOT NULL,
+    state text DEFAULT 'queued'::text NOT NULL,
+    queued_at timestamp with time zone DEFAULT now() NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    process_after timestamp with time zone,
+    num_resets integer DEFAULT 0 NOT NULL,
+    num_failures integer DEFAULT 0 NOT NULL,
+    last_heartbeat_at timestamp with time zone,
+    execution_logs json[],
+    worker_hostname text DEFAULT ''::text NOT NULL,
+    failure_message text,
+    cancel boolean DEFAULT false NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    coverage_gaps jsonb DEFAULT '[]'::jsonb NOT NULL
+);
+
+COMMENT ON TABLE codeintel_indexing_agent_runs IS 'One row per run of the auto-indexing configuration agent for a repository. The table doubles as its own dbworker queue: each row is both the job and its result.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_runs.commit IS 'The commit the agent worked against; resolved when the run starts.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_runs.agent_version IS 'The version of the agent (prompt, tools, and model selection; see indexingagent.AgentVersion) that processed the run. NULL until the run starts.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_runs.model IS 'The model ref the agent was declared to use for the run, for example openai::responses-v1::gpt-6-luna. NULL until the run starts.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_runs.outcome IS 'The agent''s result, NULL until it finishes. One of configured, needs_intervention, gave_up (validated in Go).';
+
+COMMENT ON COLUMN codeintel_indexing_agent_runs.summary IS 'The agent''s explanation of what it did and found, written for an administrator.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_runs.intervention_kind IS 'Set when outcome is needs_intervention. One of missing_secrets, unsupported_project, indexer_failure, other (validated in Go).';
+
+COMMENT ON COLUMN codeintel_indexing_agent_runs.intervention_details IS 'What the administrator must do, when outcome is needs_intervention.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_runs.needed_secrets IS 'Names (never values) of executor secrets the agent determined the repository''s index jobs need but that are not configured.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_runs.saved_configuration IS 'The configuration the agent wrote to lsif_index_configuration, when outcome is configured.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_runs.index_attempts IS 'Number of index jobs the agent executed on executors during the run.';
+
+COMMENT ON COLUMN codeintel_indexing_agent_runs.coverage_gaps IS 'Code the saved configuration does not index, as a JSON array of objects with language, root, reason, and bytes. Empty unless outcome is configured.';
+
+CREATE SEQUENCE codeintel_indexing_agent_runs_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE codeintel_indexing_agent_runs_id_seq OWNED BY codeintel_indexing_agent_runs.id;
 
 CREATE TABLE codeintel_inference_scripts (
     insert_timestamp timestamp with time zone DEFAULT now() NOT NULL,
@@ -4842,12 +5507,21 @@ CREATE TABLE execd_sessions (
     state text DEFAULT 'creating'::text NOT NULL,
     failure_reason text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    last_transitioned_at timestamp with time zone DEFAULT now() NOT NULL
+    last_transitioned_at timestamp with time zone DEFAULT now() NOT NULL,
+    pool text DEFAULT 'default'::text NOT NULL,
+    pool_wait_reason text,
+    pool_waited_at timestamp with time zone
 );
 
 COMMENT ON COLUMN execd_sessions.request_id IS 'Backend-generated idempotency key sent to the session manager when creating the session.';
 
 COMMENT ON COLUMN execd_sessions.manager_session_id IS 'Session identifier assigned by the session manager.';
+
+COMMENT ON COLUMN execd_sessions.pool IS 'Session manager pool that the session counts toward, such as codeintel.';
+
+COMMENT ON COLUMN execd_sessions.pool_wait_reason IS 'Reason, such as POOL_FULL or POOL_DRAINING, with which the session manager last refused to admit the session to its pool. The session waits while it is creating and has no manager_session_id.';
+
+COMMENT ON COLUMN execd_sessions.pool_waited_at IS 'Time when the session manager last refused to admit the session to its pool.';
 
 CREATE SEQUENCE execd_sessions_id_seq
     START WITH 1
@@ -5289,7 +5963,10 @@ CREATE TABLE github_app_installs (
     account_url text,
     account_type text,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    permissions jsonb,
+    repository_selection text,
+    CONSTRAINT github_app_installs_permissions_is_object CHECK (((permissions IS NULL) OR (jsonb_typeof(permissions) = 'object'::text)))
 );
 
 CREATE SEQUENCE github_app_installs_id_seq
@@ -5381,12 +6058,18 @@ CREATE TABLE gitserver_repos (
     default_branch_tip_commit_id text,
     default_branch_tip_commit_date timestamp with time zone,
     consecutive_external_connectivity_errors integer DEFAULT 0 NOT NULL,
+    fetching_gitserver text,
+    fetching_since timestamp with time zone,
     CONSTRAINT gitserver_repos_default_branch_tip_metadata_consistent CHECK ((((default_branch_tip_commit_id IS NULL) = (default_branch_tip_commit_date IS NULL)) AND ((default_branch_tip_commit_id IS NULL) OR (default_branch_tip_commit_id ~ '^[^[:space:]](.*[^[:space:]])?$'::text))))
 );
 
 COMMENT ON COLUMN gitserver_repos.corrupted_at IS 'Timestamp of when repo corruption was detected';
 
 COMMENT ON COLUMN gitserver_repos.corruption_logs IS 'Log output of repo corruptions that have been detected - encoded as json';
+
+COMMENT ON COLUMN gitserver_repos.fetching_gitserver IS 'With gitserver continuity, the gitserver address the worker sent the repository''s fetch or clone to and has not seen finish. Fetch jobs and clone progress go to it while fetching_since is recent.';
+
+COMMENT ON COLUMN gitserver_repos.fetching_since IS 'When the worker sent the fetch or clone to fetching_gitserver.';
 
 COMMENT ON CONSTRAINT gitserver_repos_default_branch_tip_metadata_consistent ON gitserver_repos IS 'Requires the default branch tip commit ID and date to both be set or both be null and rejects empty or whitespace-padded commit IDs';
 
@@ -5859,6 +6542,41 @@ CREATE SEQUENCE insights_settings_migration_jobs_id_seq
 
 ALTER SEQUENCE insights_settings_migration_jobs_id_seq OWNED BY insights_settings_migration_jobs.id;
 
+CREATE TABLE license_max_user_counts (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    license_signature text NOT NULL,
+    max_user_count integer NOT NULL,
+    reached_at timestamp with time zone NOT NULL
+);
+
+CREATE SEQUENCE license_max_user_counts_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE license_max_user_counts_id_seq OWNED BY license_max_user_counts.id;
+
+CREATE TABLE license_online_check_states (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    license_hash text NOT NULL,
+    is_valid boolean NOT NULL,
+    invalid_reason text,
+    last_checked_at timestamp with time zone NOT NULL
+);
+
+CREATE SEQUENCE license_online_check_states_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE license_online_check_states_id_seq OWNED BY license_online_check_states.id;
+
 CREATE SEQUENCE lsif_configuration_policies_id_seq
     AS integer
     START WITH 1
@@ -6109,7 +6827,8 @@ CREATE TABLE lsif_index_configuration (
     repository_id integer NOT NULL,
     data bytea NOT NULL,
     autoindex_enabled boolean DEFAULT true NOT NULL,
-    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    indexing_agent_run_id bigint
 );
 
 COMMENT ON TABLE lsif_index_configuration IS 'Stores the configuration used for code intel index jobs for a repository.';
@@ -6117,6 +6836,8 @@ COMMENT ON TABLE lsif_index_configuration IS 'Stores the configuration used for 
 COMMENT ON COLUMN lsif_index_configuration.data IS 'The raw user-supplied [configuration](https://sourcegraph.com/github.com/sourcegraph/sourcegraph@3.23/-/blob/enterprise/internal/codeintel/autoindex/config/types.go#L3:6) (encoded in JSONC).';
 
 COMMENT ON COLUMN lsif_index_configuration.autoindex_enabled IS 'Whether or not auto-indexing should be attempted on this repo. Index jobs may be inferred from the repository contents if data is empty.';
+
+COMMENT ON COLUMN lsif_index_configuration.indexing_agent_run_id IS 'The auto-indexing configuration agent run that wrote data, or NULL when an administrator wrote it. Saving through the admin API always clears it.';
 
 CREATE SEQUENCE lsif_index_configuration_id_seq
     START WITH 1
@@ -6610,6 +7331,23 @@ CREATE TABLE metering_events_export_queue (
     CONSTRAINT metering_events_export_queue_count_check CHECK ((count > 0))
 );
 
+CREATE TABLE monthly_active_user_denials (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    user_id integer NOT NULL,
+    month date NOT NULL,
+    first_denied_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE SEQUENCE monthly_active_user_denials_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE monthly_active_user_denials_id_seq OWNED BY monthly_active_user_denials.id;
+
 CREATE TABLE monthly_active_users (
     id bigint NOT NULL,
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
@@ -6635,26 +7373,6 @@ CREATE TABLE names (
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
     CONSTRAINT names_check CHECK (((user_id IS NOT NULL) OR (org_id IS NOT NULL) OR (team_id IS NOT NULL)))
 );
-
-CREATE TABLE namespace_permissions (
-    id integer NOT NULL,
-    namespace text NOT NULL,
-    resource_id integer NOT NULL,
-    user_id integer NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
-    CONSTRAINT namespace_not_blank CHECK ((namespace <> ''::text))
-);
-
-CREATE SEQUENCE namespace_permissions_id_seq
-    AS integer
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-ALTER SEQUENCE namespace_permissions_id_seq OWNED BY namespace_permissions.id;
 
 CREATE TABLE notebook_stars (
     notebook_id integer NOT NULL,
@@ -6736,7 +7454,8 @@ CREATE TABLE notifications (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     user_id integer,
-    kind text DEFAULT ''::text NOT NULL
+    kind text DEFAULT ''::text NOT NULL,
+    last_occurred_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 COMMENT ON TABLE notifications IS 'Persisted admin and user notifications with deduplication and dismiss/reoccur lifecycle.';
@@ -6750,6 +7469,8 @@ COMMENT ON COLUMN notifications.dismissed_at IS 'When set, notification was dism
 COMMENT ON COLUMN notifications.occurrence_count IS 'Number of times this notification has been emitted (incremented on re-occurrence after dismiss).';
 
 COMMENT ON COLUMN notifications.user_id IS 'When set, this notification is scoped to a single user.';
+
+COMMENT ON COLUMN notifications.last_occurred_at IS 'When the current occurrence began: on insert, or when an upsert revived the dismissed notification or reported a new event.';
 
 CREATE SEQUENCE notifications_id_seq
     START WITH 1
@@ -7733,6 +8454,28 @@ CREATE SEQUENCE repository_fetch_history_id_seq
 
 ALTER SEQUENCE repository_fetch_history_id_seq OWNED BY repository_fetch_history.id;
 
+CREATE TABLE resource_permissions (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    resource_type text NOT NULL,
+    resource_id bigint NOT NULL,
+    action text NOT NULL,
+    user_id integer NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone,
+    CONSTRAINT action_not_blank CHECK ((action <> ''::text)),
+    CONSTRAINT resource_type_not_blank CHECK ((resource_type <> ''::text))
+);
+
+CREATE SEQUENCE resource_permissions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE resource_permissions_id_seq OWNED BY resource_permissions.id;
+
 CREATE TABLE review_description_link_rules (
     id integer NOT NULL,
     tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
@@ -7832,6 +8575,32 @@ CREATE SEQUENCE roles_id_seq
     CACHE 1;
 
 ALTER SEQUENCE roles_id_seq OWNED BY roles.id;
+
+CREATE TABLE sams_session_mappings (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    sams_session_id text NOT NULL,
+    session_id text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL
+);
+
+COMMENT ON TABLE sams_session_mappings IS 'Maps a SAMS session to the Sourcegraph session created when the user signed in with it, so that signing out of or revoking the SAMS session also ends the Sourcegraph session.';
+
+COMMENT ON COLUMN sams_session_mappings.sams_session_id IS 'SAMS session ID, the value of the accounts_session_v2 cookie.';
+
+COMMENT ON COLUMN sams_session_mappings.session_id IS 'Sourcegraph session ID, the decoded value of the sgs cookie.';
+
+COMMENT ON COLUMN sams_session_mappings.expires_at IS 'When the Sourcegraph session expires at the latest. Expired rows are deleted periodically.';
+
+CREATE SEQUENCE sams_session_mappings_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE sams_session_mappings_id_seq OWNED BY sams_session_mappings.id;
 
 CREATE TABLE saved_searches (
     id integer NOT NULL,
@@ -8069,6 +8838,155 @@ CREATE SEQUENCE settings_migrations_id_seq
     CACHE 1;
 
 ALTER SEQUENCE settings_migrations_id_seq OWNED BY settings_migrations.id;
+
+CREATE TABLE signal_facets (
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    signal_id bigint NOT NULL,
+    ordinal integer NOT NULL,
+    signal_type text NOT NULL,
+    key text NOT NULL,
+    value_text text,
+    value_number double precision,
+    value_time timestamp with time zone
+);
+
+CREATE TABLE signal_index_state (
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    generation bigint DEFAULT 0 NOT NULL
+);
+
+CREATE TABLE signal_providers (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    kind text NOT NULL,
+    name text NOT NULL,
+    enabled boolean DEFAULT false NOT NULL,
+    encrypted_config text DEFAULT '{}'::text NOT NULL,
+    encryption_key_id text DEFAULT ''::text NOT NULL,
+    sync_interval_seconds integer DEFAULT 3600 NOT NULL,
+    state text DEFAULT 'pending'::text NOT NULL,
+    sync_cursor jsonb,
+    normalizer_version integer DEFAULT 0 NOT NULL,
+    retrigger boolean DEFAULT true NOT NULL,
+    last_synced_at timestamp with time zone,
+    last_caught_up_at timestamp with time zone,
+    last_error text,
+    last_error_at timestamp with time zone,
+    skipped_count bigint DEFAULT 0 NOT NULL,
+    outcome_counts jsonb DEFAULT '{}'::jsonb NOT NULL,
+    deleted_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE SEQUENCE signal_providers_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE signal_providers_id_seq OWNED BY signal_providers.id;
+
+CREATE TABLE signal_revisions (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    signal_id bigint NOT NULL,
+    provider_id bigint NOT NULL,
+    generation bigint NOT NULL,
+    operation text NOT NULL,
+    origin text NOT NULL,
+    content_hash bytea NOT NULL,
+    revision_time timestamp with time zone,
+    revision_seq bigint,
+    retrigger boolean NOT NULL,
+    baseline boolean NOT NULL,
+    normalizer_version integer NOT NULL,
+    type_version integer DEFAULT 0 NOT NULL,
+    pushed_by integer,
+    record jsonb,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE SEQUENCE signal_revisions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE signal_revisions_id_seq OWNED BY signal_revisions.id;
+
+CREATE TABLE signal_subjects (
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    signal_id bigint NOT NULL,
+    ordinal integer NOT NULL,
+    ecosystem text NOT NULL,
+    subject_key text NOT NULL,
+    affected jsonb NOT NULL,
+    symbols text[]
+);
+
+CREATE TABLE signal_terms (
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    signal_id bigint NOT NULL,
+    term text NOT NULL COLLATE pg_catalog."C",
+    generation bigint NOT NULL
+);
+
+CREATE TABLE signal_types (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    name text NOT NULL,
+    builtin_kind text,
+    version integer NOT NULL,
+    schema jsonb NOT NULL,
+    indexed jsonb DEFAULT '[]'::jsonb NOT NULL,
+    no_retrigger text[] DEFAULT '{}'::text[] NOT NULL,
+    ecosystems text[] DEFAULT '{}'::text[] NOT NULL,
+    display jsonb DEFAULT '{}'::jsonb NOT NULL,
+    indexed_version integer NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE SEQUENCE signal_types_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE signal_types_id_seq OWNED BY signal_types.id;
+
+CREATE TABLE signals (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    provider_id bigint NOT NULL,
+    signal_type text NOT NULL,
+    idempotency_key text NOT NULL,
+    title text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    attributes jsonb DEFAULT '{}'::jsonb NOT NULL,
+    withdrawn boolean DEFAULT false NOT NULL,
+    repo_id integer,
+    content_hash bytea NOT NULL,
+    trigger_hash bytea NOT NULL,
+    revision_time timestamp with time zone,
+    revision_seq bigint,
+    generation bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE SEQUENCE signals_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE signals_id_seq OWNED BY signals.id;
 
 CREATE VIEW site_config WITH (security_invoker='true') AS
  SELECT site_id,
@@ -8699,6 +9617,104 @@ CREATE SEQUENCE webhooks_id_seq
 
 ALTER SEQUENCE webhooks_id_seq OWNED BY webhooks.id;
 
+CREATE TABLE zoekt_activation_counters (
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    seq bigint DEFAULT 0 NOT NULL
+);
+
+CREATE TABLE zoekt_generations (
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    repo_id integer NOT NULL,
+    slot integer NOT NULL,
+    generation bigint NOT NULL,
+    manifest_digest text NOT NULL,
+    manifest_key text NOT NULL,
+    min_reader_version integer DEFAULT 0 NOT NULL,
+    published_at timestamp with time zone DEFAULT now() NOT NULL,
+    active_generation bigint,
+    active_manifest_digest text,
+    active_manifest_key text,
+    activated_at timestamp with time zone,
+    activation_seq bigint,
+    activation_readiness jsonb DEFAULT '{}'::jsonb NOT NULL,
+    CONSTRAINT zoekt_generations_active_check CHECK ((((active_generation IS NULL) AND (active_manifest_digest IS NULL) AND (active_manifest_key IS NULL) AND (activation_seq IS NULL)) OR ((active_generation IS NOT NULL) AND (active_generation > 0) AND (active_generation <= generation) AND (active_manifest_digest IS NOT NULL) AND (active_manifest_key IS NOT NULL) AND (activation_seq IS NOT NULL)))),
+    CONSTRAINT zoekt_generations_generation_check CHECK ((generation > 0)),
+    CONSTRAINT zoekt_generations_readiness_check CHECK ((jsonb_typeof(activation_readiness) = 'object'::text)),
+    CONSTRAINT zoekt_generations_slot_check CHECK (((slot >= 0) AND (slot < 1024)))
+);
+
+CREATE TABLE zoekt_index_history (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    repo_id integer NOT NULL,
+    job_id bigint NOT NULL,
+    reason text NOT NULL,
+    outcome text NOT NULL,
+    error text,
+    queued_at timestamp with time zone NOT NULL,
+    started_at timestamp with time zone NOT NULL,
+    finished_at timestamp with time zone DEFAULT now() NOT NULL,
+    worker_hostname text,
+    generation bigint,
+    branches jsonb DEFAULT '[]'::jsonb NOT NULL,
+    phase_durations jsonb DEFAULT '{}'::jsonb NOT NULL,
+    build text,
+    full_build_reason text,
+    telemetry_exported_at timestamp with time zone,
+    CONSTRAINT zoekt_index_history_build_check CHECK ((build = ANY (ARRAY['full'::text, 'delta'::text, 'metadata'::text]))),
+    CONSTRAINT zoekt_index_history_outcome_check CHECK ((outcome = ANY (ARRAY['published'::text, 'restored'::text, 'retired'::text, 'unchanged'::text, 'superseded'::text, 'skipped'::text, 'failed'::text]))),
+    CONSTRAINT zoekt_index_history_valid_error CHECK (((outcome = ANY (ARRAY['failed'::text, 'skipped'::text])) = (error IS NOT NULL)))
+);
+
+CREATE SEQUENCE zoekt_index_history_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE zoekt_index_history_id_seq OWNED BY zoekt_index_history.id;
+
+CREATE TABLE zoekt_index_jobs (
+    id bigint NOT NULL,
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    repo_id integer NOT NULL,
+    state text DEFAULT 'queued'::text NOT NULL,
+    failure_message text,
+    queued_at timestamp with time zone DEFAULT now() NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    process_after timestamp with time zone,
+    num_resets integer DEFAULT 0 NOT NULL,
+    num_failures integer DEFAULT 0 NOT NULL,
+    last_heartbeat_at timestamp with time zone,
+    execution_logs json[],
+    worker_hostname text DEFAULT ''::text NOT NULL,
+    cancel boolean DEFAULT false NOT NULL,
+    reason text NOT NULL,
+    priority integer DEFAULT 0 NOT NULL,
+    phase text
+);
+
+CREATE SEQUENCE zoekt_index_jobs_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE zoekt_index_jobs_id_seq OWNED BY zoekt_index_jobs.id;
+
+CREATE TABLE zoekt_replica_sessions (
+    tenant_id integer DEFAULT (current_setting('app.current_tenant'::text))::integer NOT NULL,
+    replica text NOT NULL,
+    incarnation text NOT NULL,
+    feature_version integer NOT NULL,
+    registered_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT zoekt_replica_sessions_incarnation_check CHECK ((incarnation <> ''::text)),
+    CONSTRAINT zoekt_replica_sessions_replica_check CHECK ((replica <> ''::text))
+);
+
 CREATE TABLE zoekt_repos (
     repo_id integer NOT NULL,
     branches jsonb DEFAULT '[]'::jsonb NOT NULL,
@@ -8710,12 +9726,24 @@ CREATE TABLE zoekt_repos (
     last_index_status text,
     last_index_failure_message text,
     skipped_files jsonb,
-    skipped_files_total bigint
+    skipped_files_total bigint,
+    last_index_attempt_at timestamp with time zone,
+    failed_index_attempts integer DEFAULT 0 NOT NULL,
+    refs_indexed_at timestamp with time zone,
+    index_corrupted_at timestamp with time zone
 );
 
 COMMENT ON COLUMN zoekt_repos.skipped_files IS 'Counts of files Zoekt skipped at index time, per skip reason, from the last index that reported them. NULL if never reported.';
 
 COMMENT ON COLUMN zoekt_repos.skipped_files_total IS 'Number of distinct files Zoekt skipped at index time, summed over all skip reasons in skipped_files. NULL if never reported.';
+
+COMMENT ON COLUMN zoekt_repos.last_index_attempt_at IS 'When the latest Zoekt index job finished.';
+
+COMMENT ON COLUMN zoekt_repos.failed_index_attempts IS 'Index jobs that failed in a row; the reconciler backs off retrying for longer the more there are.';
+
+COMMENT ON COLUMN zoekt_repos.refs_indexed_at IS 'When the latest index job that published or found the index current started. Refs that changed before then are indexed.';
+
+COMMENT ON COLUMN zoekt_repos.index_corrupted_at IS 'When a webserver found the latest index generation missing or damaged. A repair job builds it again.';
 
 ALTER TABLE ONLY abc_executor_tasks ALTER COLUMN id SET DEFAULT nextval('abc_executor_tasks_id_seq'::regclass);
 
@@ -8735,6 +9763,8 @@ ALTER TABLE ONLY agent_handoff_connections ALTER COLUMN id SET DEFAULT nextval('
 
 ALTER TABLE ONLY agent_handoffs ALTER COLUMN id SET DEFAULT nextval('agent_handoffs_id_seq'::regclass);
 
+ALTER TABLE ONLY aggregated_user_statistics_refresh_states ALTER COLUMN id SET DEFAULT nextval('aggregated_user_statistics_refresh_states_id_seq'::regclass);
+
 ALTER TABLE ONLY assigned_owners ALTER COLUMN id SET DEFAULT nextval('assigned_owners_id_seq'::regclass);
 
 ALTER TABLE ONLY assigned_teams ALTER COLUMN id SET DEFAULT nextval('assigned_teams_id_seq'::regclass);
@@ -8744,6 +9774,8 @@ ALTER TABLE ONLY auth_provider_wizard_drafts ALTER COLUMN id SET DEFAULT nextval
 ALTER TABLE ONLY batch_change_agent_access_grants ALTER COLUMN id SET DEFAULT nextval('batch_change_agent_access_grants_id_seq'::regclass);
 
 ALTER TABLE ONLY batch_change_agent_action_receipts ALTER COLUMN id SET DEFAULT nextval('batch_change_agent_action_receipts_id_seq'::regclass);
+
+ALTER TABLE ONLY batch_change_agent_cleanup_jobs ALTER COLUMN id SET DEFAULT nextval('batch_change_agent_cleanup_jobs_id_seq'::regclass);
 
 ALTER TABLE ONLY batch_change_agent_deepsearch_conversation_mappings ALTER COLUMN id SET DEFAULT nextval('batch_change_agent_deepsearch_conversation_mappings_id_seq'::regclass);
 
@@ -8755,7 +9787,11 @@ ALTER TABLE ONLY batch_change_agent_jobs ALTER COLUMN id SET DEFAULT nextval('ba
 
 ALTER TABLE ONLY batch_change_agent_metered_changesets ALTER COLUMN id SET DEFAULT nextval('batch_change_agent_metered_changesets_id_seq'::regclass);
 
+ALTER TABLE ONLY batch_change_agent_pending_inputs ALTER COLUMN id SET DEFAULT nextval('batch_change_agent_pending_inputs_id_seq'::regclass);
+
 ALTER TABLE ONLY batch_change_agent_publication_grants ALTER COLUMN id SET DEFAULT nextval('batch_change_agent_publication_grants_id_seq'::regclass);
+
+ALTER TABLE ONLY batch_change_agent_queued_messages ALTER COLUMN id SET DEFAULT nextval('batch_change_agent_queued_messages_id_seq'::regclass);
 
 ALTER TABLE ONLY batch_change_agent_refusals ALTER COLUMN id SET DEFAULT nextval('batch_change_agent_refusals_id_seq'::regclass);
 
@@ -8777,6 +9813,8 @@ ALTER TABLE ONLY batch_changes ALTER COLUMN id SET DEFAULT nextval('batch_change
 
 ALTER TABLE ONLY batch_changes_coding_agent_entitlement_usage ALTER COLUMN id SET DEFAULT nextval('batch_changes_coding_agent_entitlement_usage_id_seq'::regclass);
 
+ALTER TABLE ONLY batch_changes_execd_step_cache_entries ALTER COLUMN id SET DEFAULT nextval('batch_changes_execd_step_cache_entries_id_seq'::regclass);
+
 ALTER TABLE ONLY batch_changes_published_changesets_entitlement_usage ALTER COLUMN id SET DEFAULT nextval('batch_changes_published_changesets_entitlement_usage_id_seq'::regclass);
 
 ALTER TABLE ONLY batch_changes_site_credentials ALTER COLUMN id SET DEFAULT nextval('batch_changes_site_credentials_id_seq'::regclass);
@@ -8791,6 +9829,8 @@ ALTER TABLE ONLY batch_spec_resolution_jobs ALTER COLUMN id SET DEFAULT nextval(
 
 ALTER TABLE ONLY batch_spec_workspace_execution_events ALTER COLUMN id SET DEFAULT nextval('batch_spec_workspace_execution_events_id_seq'::regclass);
 
+ALTER TABLE ONLY batch_spec_workspace_execution_job_steps ALTER COLUMN id SET DEFAULT nextval('batch_spec_workspace_execution_job_steps_id_seq'::regclass);
+
 ALTER TABLE ONLY batch_spec_workspace_execution_jobs ALTER COLUMN id SET DEFAULT nextval('batch_spec_workspace_execution_jobs_id_seq'::regclass);
 
 ALTER TABLE ONLY batch_spec_workspace_files ALTER COLUMN id SET DEFAULT nextval('batch_spec_workspace_files_id_seq'::regclass);
@@ -8803,9 +9843,21 @@ ALTER TABLE ONLY cached_available_indexers ALTER COLUMN id SET DEFAULT nextval('
 
 ALTER TABLE ONLY change_request_analysis_jobs ALTER COLUMN id SET DEFAULT nextval('change_request_analysis_jobs_id_seq'::regclass);
 
-ALTER TABLE ONLY change_request_chat_messages ALTER COLUMN id SET DEFAULT nextval('change_request_chat_messages_id_seq'::regclass);
+ALTER TABLE ONLY change_request_comment_push_jobs ALTER COLUMN id SET DEFAULT nextval('change_request_comment_push_jobs_id_seq'::regclass);
+
+ALTER TABLE ONLY change_request_comment_reactions ALTER COLUMN id SET DEFAULT nextval('change_request_comment_reactions_id_seq'::regclass);
+
+ALTER TABLE ONLY change_request_comment_threads ALTER COLUMN id SET DEFAULT nextval('change_request_comment_threads_id_seq'::regclass);
+
+ALTER TABLE ONLY change_request_comments ALTER COLUMN id SET DEFAULT nextval('change_request_comments_id_seq'::regclass);
 
 ALTER TABLE ONLY change_request_deepsearch_conversations ALTER COLUMN id SET DEFAULT nextval('change_request_deepsearch_conversations_id_seq'::regclass);
+
+ALTER TABLE ONLY change_request_discussion_reads ALTER COLUMN id SET DEFAULT nextval('change_request_discussion_reads_id_seq'::regclass);
+
+ALTER TABLE ONLY change_request_label_names ALTER COLUMN id SET DEFAULT nextval('change_request_label_names_id_seq'::regclass);
+
+ALTER TABLE ONLY change_request_mention_notification_jobs ALTER COLUMN id SET DEFAULT nextval('change_request_mention_notification_jobs_id_seq'::regclass);
 
 ALTER TABLE ONLY change_request_reports ALTER COLUMN id SET DEFAULT nextval('change_request_reports_id_seq'::regclass);
 
@@ -8826,6 +9878,8 @@ ALTER TABLE ONLY change_requests ALTER COLUMN id SET DEFAULT nextval('change_req
 ALTER TABLE ONLY changeset_events ALTER COLUMN id SET DEFAULT nextval('changeset_events_id_seq'::regclass);
 
 ALTER TABLE ONLY changeset_followup_commits ALTER COLUMN id SET DEFAULT nextval('changeset_followup_commits_id_seq'::regclass);
+
+ALTER TABLE ONLY changeset_hook_event_job_steps ALTER COLUMN id SET DEFAULT nextval('changeset_hook_event_job_steps_id_seq'::regclass);
 
 ALTER TABLE ONLY changeset_hook_event_jobs ALTER COLUMN id SET DEFAULT nextval('changeset_hook_event_jobs_id_seq'::regclass);
 
@@ -8878,6 +9932,10 @@ ALTER TABLE ONLY codeintel_destination_backfill_rounds ALTER COLUMN id SET DEFAU
 ALTER TABLE ONLY codeintel_destination_write_history ALTER COLUMN id SET DEFAULT nextval('codeintel_destination_write_history_id_seq'::regclass);
 
 ALTER TABLE ONLY codeintel_destination_write_jobs ALTER COLUMN id SET DEFAULT nextval('codeintel_destination_write_jobs_id_seq'::regclass);
+
+ALTER TABLE ONLY codeintel_indexing_agent_run_steps ALTER COLUMN id SET DEFAULT nextval('codeintel_indexing_agent_run_steps_id_seq'::regclass);
+
+ALTER TABLE ONLY codeintel_indexing_agent_runs ALTER COLUMN id SET DEFAULT nextval('codeintel_indexing_agent_runs_id_seq'::regclass);
 
 ALTER TABLE ONLY codeintel_inference_scripts ALTER COLUMN id SET DEFAULT nextval('codeintel_inference_scripts_id_seq'::regclass);
 
@@ -9025,6 +10083,10 @@ ALTER TABLE ONLY insights_query_runner_jobs_dependencies ALTER COLUMN id SET DEF
 
 ALTER TABLE ONLY insights_settings_migration_jobs ALTER COLUMN id SET DEFAULT nextval('insights_settings_migration_jobs_id_seq'::regclass);
 
+ALTER TABLE ONLY license_max_user_counts ALTER COLUMN id SET DEFAULT nextval('license_max_user_counts_id_seq'::regclass);
+
+ALTER TABLE ONLY license_online_check_states ALTER COLUMN id SET DEFAULT nextval('license_online_check_states_id_seq'::regclass);
+
 ALTER TABLE ONLY lsif_configuration_policies ALTER COLUMN id SET DEFAULT nextval('lsif_configuration_policies_id_seq'::regclass);
 
 ALTER TABLE ONLY lsif_dependency_indexing_jobs ALTER COLUMN id SET DEFAULT nextval('lsif_dependency_indexing_jobs_id_seq1'::regclass);
@@ -9047,9 +10109,9 @@ ALTER TABLE ONLY lsif_retention_configuration ALTER COLUMN id SET DEFAULT nextva
 
 ALTER TABLE ONLY mcp_code_finder_entitlement_usage ALTER COLUMN id SET DEFAULT nextval('mcp_code_finder_entitlement_usage_id_seq'::regclass);
 
-ALTER TABLE ONLY monthly_active_users ALTER COLUMN id SET DEFAULT nextval('monthly_active_users_id_seq'::regclass);
+ALTER TABLE ONLY monthly_active_user_denials ALTER COLUMN id SET DEFAULT nextval('monthly_active_user_denials_id_seq'::regclass);
 
-ALTER TABLE ONLY namespace_permissions ALTER COLUMN id SET DEFAULT nextval('namespace_permissions_id_seq'::regclass);
+ALTER TABLE ONLY monthly_active_users ALTER COLUMN id SET DEFAULT nextval('monthly_active_users_id_seq'::regclass);
 
 ALTER TABLE ONLY notebooks ALTER COLUMN id SET DEFAULT nextval('notebooks_id_seq'::regclass);
 
@@ -9115,6 +10177,8 @@ ALTER TABLE ONLY repository_blocks ALTER COLUMN id SET DEFAULT nextval('reposito
 
 ALTER TABLE ONLY repository_fetch_history ALTER COLUMN id SET DEFAULT nextval('repository_fetch_history_id_seq'::regclass);
 
+ALTER TABLE ONLY resource_permissions ALTER COLUMN id SET DEFAULT nextval('resource_permissions_id_seq'::regclass);
+
 ALTER TABLE ONLY review_description_link_rules ALTER COLUMN id SET DEFAULT nextval('review_description_link_rules_id_seq'::regclass);
 
 ALTER TABLE ONLY review_repository_sync_jobs ALTER COLUMN id SET DEFAULT nextval('review_repository_sync_jobs_id_seq'::regclass);
@@ -9122,6 +10186,8 @@ ALTER TABLE ONLY review_repository_sync_jobs ALTER COLUMN id SET DEFAULT nextval
 ALTER TABLE ONLY review_semgrep_connections ALTER COLUMN id SET DEFAULT nextval('review_semgrep_connections_id_seq'::regclass);
 
 ALTER TABLE ONLY roles ALTER COLUMN id SET DEFAULT nextval('roles_id_seq'::regclass);
+
+ALTER TABLE ONLY sams_session_mappings ALTER COLUMN id SET DEFAULT nextval('sams_session_mappings_id_seq'::regclass);
 
 ALTER TABLE ONLY saved_searches ALTER COLUMN id SET DEFAULT nextval('saved_searches_id_seq'::regclass);
 
@@ -9142,6 +10208,14 @@ ALTER TABLE ONLY search_contexts ALTER COLUMN id SET DEFAULT nextval('search_con
 ALTER TABLE ONLY settings ALTER COLUMN id SET DEFAULT nextval('settings_id_seq'::regclass);
 
 ALTER TABLE ONLY settings_migrations ALTER COLUMN id SET DEFAULT nextval('settings_migrations_id_seq'::regclass);
+
+ALTER TABLE ONLY signal_providers ALTER COLUMN id SET DEFAULT nextval('signal_providers_id_seq'::regclass);
+
+ALTER TABLE ONLY signal_revisions ALTER COLUMN id SET DEFAULT nextval('signal_revisions_id_seq'::regclass);
+
+ALTER TABLE ONLY signal_types ALTER COLUMN id SET DEFAULT nextval('signal_types_id_seq'::regclass);
+
+ALTER TABLE ONLY signals ALTER COLUMN id SET DEFAULT nextval('signals_id_seq'::regclass);
 
 ALTER TABLE ONLY slack_configurations ALTER COLUMN id SET DEFAULT nextval('slack_configurations_id_seq'::regclass);
 
@@ -9182,6 +10256,10 @@ ALTER TABLE ONLY vulnerability_matches ALTER COLUMN id SET DEFAULT nextval('vuln
 ALTER TABLE ONLY webhook_logs ALTER COLUMN id SET DEFAULT nextval('webhook_logs_id_seq'::regclass);
 
 ALTER TABLE ONLY webhooks ALTER COLUMN id SET DEFAULT nextval('webhooks_id_seq'::regclass);
+
+ALTER TABLE ONLY zoekt_index_history ALTER COLUMN id SET DEFAULT nextval('zoekt_index_history_id_seq'::regclass);
+
+ALTER TABLE ONLY zoekt_index_jobs ALTER COLUMN id SET DEFAULT nextval('zoekt_index_jobs_id_seq'::regclass);
 
 ALTER TABLE ONLY abc_container_executions
     ADD CONSTRAINT abc_container_executions_pkey PRIMARY KEY (id, tenant_id);
@@ -9225,6 +10303,12 @@ ALTER TABLE ONLY agent_handoffs
 ALTER TABLE ONLY aggregated_user_statistics
     ADD CONSTRAINT aggregated_user_statistics_pkey PRIMARY KEY (user_id);
 
+ALTER TABLE ONLY aggregated_user_statistics_refresh_states
+    ADD CONSTRAINT aggregated_user_statistics_refresh_states_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY aggregated_user_statistics_refresh_states
+    ADD CONSTRAINT aggregated_user_statistics_refresh_states_tenant_key UNIQUE (tenant_id);
+
 ALTER TABLE ONLY assigned_owners
     ADD CONSTRAINT assigned_owners_pkey PRIMARY KEY (id);
 
@@ -9243,11 +10327,20 @@ ALTER TABLE ONLY batch_change_agent_action_receipts
 ALTER TABLE ONLY batch_change_agent_action_receipts
     ADD CONSTRAINT batch_change_agent_action_receipts_request_key UNIQUE (tenant_id, agent_id, request_id);
 
+ALTER TABLE ONLY batch_change_agent_cleanup_jobs
+    ADD CONSTRAINT batch_change_agent_cleanup_jo_tenant_id_agent_id_lifecycle__key UNIQUE (tenant_id, agent_id, lifecycle_revision);
+
+ALTER TABLE ONLY batch_change_agent_cleanup_jobs
+    ADD CONSTRAINT batch_change_agent_cleanup_jobs_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY batch_change_agent_deepsearch_conversation_mappings
     ADD CONSTRAINT batch_change_agent_deepsearch_conversation_mappings_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY batch_change_agent_deepsearch_conversation_mappings
     ADD CONSTRAINT batch_change_agent_deepsearch_mappings_unique_deepsearch_id UNIQUE (tenant_id, deepsearch_conversation_id);
+
+ALTER TABLE ONLY batch_change_agent_grant_expiry_reminders
+    ADD CONSTRAINT batch_change_agent_grant_expiry_reminders_pkey PRIMARY KEY (tenant_id, grant_id);
 
 ALTER TABLE ONLY batch_change_agent_inbox_cursors
     ADD CONSTRAINT batch_change_agent_inbox_cursors_agent_thread_unique UNIQUE (tenant_id, agent_id, thread_id);
@@ -9267,8 +10360,14 @@ ALTER TABLE ONLY batch_change_agent_metered_changesets
 ALTER TABLE ONLY batch_change_agent_metered_changesets
     ADD CONSTRAINT batch_change_agent_metered_changesets_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY batch_change_agent_pending_inputs
+    ADD CONSTRAINT batch_change_agent_pending_inputs_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY batch_change_agent_publication_grants
     ADD CONSTRAINT batch_change_agent_publication_grants_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY batch_change_agent_queued_messages
+    ADD CONSTRAINT batch_change_agent_queued_messages_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY batch_change_agent_refusals
     ADD CONSTRAINT batch_change_agent_refusals_pkey PRIMARY KEY (id);
@@ -9299,6 +10398,12 @@ ALTER TABLE ONLY batch_changes_coding_agent_entitlement_usage
 
 ALTER TABLE ONLY batch_changes_coding_agent_entitlement_usage
     ADD CONSTRAINT batch_changes_coding_agent_entitlement_usage_pkey UNIQUE (tenant_id, user_id, entitlement_id);
+
+ALTER TABLE ONLY batch_changes_execd_step_cache_entries
+    ADD CONSTRAINT batch_changes_execd_step_cache_entries_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY batch_changes_execd_step_cache_entries
+    ADD CONSTRAINT batch_changes_execd_step_cache_entries_user_id_key_unique UNIQUE (tenant_id, user_id, key);
 
 ALTER TABLE ONLY batch_changes
     ADD CONSTRAINT batch_changes_pkey PRIMARY KEY (id);
@@ -9336,6 +10441,12 @@ ALTER TABLE ONLY batch_spec_resolution_jobs
 ALTER TABLE ONLY batch_spec_workspace_execution_events
     ADD CONSTRAINT batch_spec_workspace_execution_events_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY batch_spec_workspace_execution_job_steps
+    ADD CONSTRAINT batch_spec_workspace_execution_job_steps_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY batch_spec_workspace_execution_job_steps
+    ADD CONSTRAINT batch_spec_workspace_execution_job_steps_step_key UNIQUE (tenant_id, job_id, output_attempt, step_index);
+
 ALTER TABLE batch_spec_workspace_execution_jobs
     ADD CONSTRAINT batch_spec_workspace_execution_jobs_no_legacy_hook_jobs CHECK ((changeset_hook_job_id IS NULL)) NOT VALID;
 
@@ -9366,11 +10477,23 @@ ALTER TABLE ONLY cached_available_indexers
 ALTER TABLE ONLY change_request_analysis_jobs
     ADD CONSTRAINT change_request_analysis_jobs_pkey PRIMARY KEY (id);
 
-ALTER TABLE ONLY change_request_chat_messages
-    ADD CONSTRAINT change_request_chat_messages_pkey PRIMARY KEY (id);
-
 ALTER TABLE ONLY change_request_ci
-    ADD CONSTRAINT change_request_ci_pkey PRIMARY KEY (tenant_id, change_request_id);
+    ADD CONSTRAINT change_request_ci_pkey PRIMARY KEY (change_request_id, tenant_id);
+
+ALTER TABLE ONLY change_request_comment_push_jobs
+    ADD CONSTRAINT change_request_comment_push_jobs_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY change_request_comment_reactions
+    ADD CONSTRAINT change_request_comment_reactions_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY change_request_comment_reactions
+    ADD CONSTRAINT change_request_comment_reactions_user UNIQUE (comment_id, user_id, emoji, tenant_id);
+
+ALTER TABLE ONLY change_request_comment_threads
+    ADD CONSTRAINT change_request_comment_threads_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY change_request_comments
+    ADD CONSTRAINT change_request_comments_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY change_request_deepsearch_conversations
     ADD CONSTRAINT change_request_deepsearch_conversations_conversation_unique UNIQUE (tenant_id, deepsearch_conversation_id);
@@ -9378,11 +10501,35 @@ ALTER TABLE ONLY change_request_deepsearch_conversations
 ALTER TABLE ONLY change_request_deepsearch_conversations
     ADD CONSTRAINT change_request_deepsearch_conversations_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY change_request_discussion_reads
+    ADD CONSTRAINT change_request_discussion_reads_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY change_request_discussion_reads
+    ADD CONSTRAINT change_request_discussion_reads_user UNIQUE (tenant_id, change_request_id, user_id);
+
 ALTER TABLE ONLY change_request_file_groupings
-    ADD CONSTRAINT change_request_file_groupings_pkey PRIMARY KEY (tenant_id, change_request_id, diff_base_oid, head_oid);
+    ADD CONSTRAINT change_request_file_groupings_pkey PRIMARY KEY (change_request_id, diff_base_oid, head_oid, tenant_id);
+
+ALTER TABLE ONLY change_request_label_names
+    ADD CONSTRAINT change_request_label_names_key UNIQUE (name_lower, tenant_id);
+
+ALTER TABLE ONLY change_request_label_names
+    ADD CONSTRAINT change_request_label_names_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY change_request_labels
+    ADD CONSTRAINT change_request_labels_pkey PRIMARY KEY (change_request_id, label_id, tenant_id);
+
+ALTER TABLE ONLY change_request_mention_notification_jobs
+    ADD CONSTRAINT change_request_mention_notification_jobs_mention_key UNIQUE (comment_id, mentioned_user_id, tenant_id);
+
+ALTER TABLE ONLY change_request_mention_notification_jobs
+    ADD CONSTRAINT change_request_mention_notification_jobs_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY change_request_reports
     ADD CONSTRAINT change_request_reports_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY change_request_repository_labels
+    ADD CONSTRAINT change_request_repository_labels_pkey PRIMARY KEY (external_service_type, code_host_url, external_repository_id, label_id, tenant_id);
 
 ALTER TABLE ONLY change_request_requested_teams
     ADD CONSTRAINT change_request_requested_teams_pkey PRIMARY KEY (tenant_id, change_request_id, team_id);
@@ -9391,7 +10538,10 @@ ALTER TABLE ONLY change_request_review_notification_jobs
     ADD CONSTRAINT change_request_review_notification_jobs_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY change_request_review_threads
-    ADD CONSTRAINT change_request_review_threads_pkey PRIMARY KEY (tenant_id, change_request_id, external_id);
+    ADD CONSTRAINT change_request_review_threads_pkey PRIMARY KEY (change_request_id, external_id, tenant_id);
+
+ALTER TABLE ONLY change_request_reviewers
+    ADD CONSTRAINT change_request_reviewers_pkey PRIMARY KEY (change_request_id, account_external_id, tenant_id);
 
 ALTER TABLE ONLY change_request_search_index
     ADD CONSTRAINT change_request_search_index_pkey PRIMARY KEY (tenant_id, change_request_id);
@@ -9430,7 +10580,7 @@ ALTER TABLE ONLY change_request_teams
     ADD CONSTRAINT change_request_teams_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY change_requests
-    ADD CONSTRAINT change_requests_key UNIQUE (tenant_id, external_service_type, code_host_url, external_repository_id, number);
+    ADD CONSTRAINT change_requests_key UNIQUE (external_service_type, code_host_url, external_repository_id, number, tenant_id);
 
 ALTER TABLE ONLY change_requests
     ADD CONSTRAINT change_requests_pkey PRIMARY KEY (id);
@@ -9443,6 +10593,12 @@ ALTER TABLE ONLY changeset_events
 
 ALTER TABLE ONLY changeset_followup_commits
     ADD CONSTRAINT changeset_followup_commits_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY changeset_hook_event_job_steps
+    ADD CONSTRAINT changeset_hook_event_job_steps_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY changeset_hook_event_job_steps
+    ADD CONSTRAINT changeset_hook_event_job_steps_step_key UNIQUE (tenant_id, job_id, output_attempt, step_index);
 
 ALTER TABLE ONLY changeset_hook_event_jobs
     ADD CONSTRAINT changeset_hook_event_jobs_event_key UNIQUE (tenant_id, changeset_hook_event_id);
@@ -9557,6 +10713,12 @@ ALTER TABLE ONLY codeintel_destination_write_jobs
 
 ALTER TABLE ONLY codeintel_destination_write_jobs
     ADD CONSTRAINT codeintel_destination_write_jobs_tenant_id_upload_id_key UNIQUE (tenant_id, upload_id);
+
+ALTER TABLE ONLY codeintel_indexing_agent_run_steps
+    ADD CONSTRAINT codeintel_indexing_agent_run_steps_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY codeintel_indexing_agent_runs
+    ADD CONSTRAINT codeintel_indexing_agent_runs_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY codeintel_inference_scripts
     ADD CONSTRAINT codeintel_inference_scripts_pkey PRIMARY KEY (id);
@@ -9838,7 +11000,7 @@ ALTER TABLE ONLY github_apps
     ADD CONSTRAINT github_apps_unique UNIQUE (app_id, client_id, base_url, tenant_id);
 
 ALTER TABLE ONLY gitserver_continuity_manifests
-    ADD CONSTRAINT gitserver_continuity_manifests_pkey PRIMARY KEY (tenant_id, repo_id);
+    ADD CONSTRAINT gitserver_continuity_manifests_pkey PRIMARY KEY (repo_id, tenant_id);
 
 ALTER TABLE ONLY gitserver_continuity_replica_sessions
     ADD CONSTRAINT gitserver_continuity_replica_sessions_pkey PRIMARY KEY (tenant_id, shard);
@@ -9957,6 +11119,18 @@ ALTER TABLE ONLY insights_query_runner_jobs
 ALTER TABLE ONLY insights_settings_migration_jobs
     ADD CONSTRAINT insights_settings_migration_jobs_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY license_max_user_counts
+    ADD CONSTRAINT license_max_user_counts_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY license_max_user_counts
+    ADD CONSTRAINT license_max_user_counts_signature_tenant_key UNIQUE (license_signature, tenant_id);
+
+ALTER TABLE ONLY license_online_check_states
+    ADD CONSTRAINT license_online_check_states_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY license_online_check_states
+    ADD CONSTRAINT license_online_check_states_tenant_key UNIQUE (tenant_id);
+
 ALTER TABLE ONLY lsif_configuration_policies
     ADD CONSTRAINT lsif_configuration_policies_pkey PRIMARY KEY (id);
 
@@ -10014,6 +11188,12 @@ ALTER TABLE ONLY mcp_code_finder_entitlement_usage
 ALTER TABLE ONLY metering_events_export_queue
     ADD CONSTRAINT metering_events_export_queue_pkey PRIMARY KEY (tenant_id, id);
 
+ALTER TABLE ONLY monthly_active_user_denials
+    ADD CONSTRAINT monthly_active_user_denials_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY monthly_active_user_denials
+    ADD CONSTRAINT monthly_active_user_denials_tenant_month_user_key UNIQUE (tenant_id, month, user_id);
+
 ALTER TABLE ONLY monthly_active_users
     ADD CONSTRAINT monthly_active_users_pkey PRIMARY KEY (id);
 
@@ -10022,9 +11202,6 @@ ALTER TABLE ONLY monthly_active_users
 
 ALTER TABLE ONLY names
     ADD CONSTRAINT names_pkey PRIMARY KEY (name, tenant_id);
-
-ALTER TABLE ONLY namespace_permissions
-    ADD CONSTRAINT namespace_permissions_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY notebook_stars
     ADD CONSTRAINT notebook_stars_pkey PRIMARY KEY (notebook_id, user_id);
@@ -10182,6 +11359,12 @@ ALTER TABLE ONLY repository_blocks
 ALTER TABLE ONLY repository_fetch_history
     ADD CONSTRAINT repository_fetch_history_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY resource_permissions
+    ADD CONSTRAINT resource_permissions_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY resource_permissions
+    ADD CONSTRAINT resource_permissions_unique_grant UNIQUE (tenant_id, resource_type, resource_id, user_id, action);
+
 ALTER TABLE ONLY review_description_link_rules
     ADD CONSTRAINT review_description_link_rules_key_prefix_key UNIQUE (tenant_id, key_prefix);
 
@@ -10202,6 +11385,12 @@ ALTER TABLE ONLY role_permissions
 
 ALTER TABLE ONLY roles
     ADD CONSTRAINT roles_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY sams_session_mappings
+    ADD CONSTRAINT sams_session_mappings_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY sams_session_mappings
+    ADD CONSTRAINT sams_session_mappings_sams_session_id_unique UNIQUE (sams_session_id, tenant_id);
 
 ALTER TABLE ONLY saved_searches
     ADD CONSTRAINT saved_searches_pkey PRIMARY KEY (id);
@@ -10247,6 +11436,36 @@ ALTER TABLE ONLY settings_migrations
 
 ALTER TABLE ONLY settings
     ADD CONSTRAINT settings_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY signal_facets
+    ADD CONSTRAINT signal_facets_pkey PRIMARY KEY (signal_id, ordinal, tenant_id);
+
+ALTER TABLE ONLY signal_index_state
+    ADD CONSTRAINT signal_index_state_pkey PRIMARY KEY (tenant_id);
+
+ALTER TABLE ONLY signal_providers
+    ADD CONSTRAINT signal_providers_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY signal_revisions
+    ADD CONSTRAINT signal_revisions_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY signal_subjects
+    ADD CONSTRAINT signal_subjects_pkey PRIMARY KEY (signal_id, ordinal, tenant_id);
+
+ALTER TABLE ONLY signal_terms
+    ADD CONSTRAINT signal_terms_pkey PRIMARY KEY (signal_id, term, tenant_id);
+
+ALTER TABLE ONLY signal_types
+    ADD CONSTRAINT signal_types_name UNIQUE (name, tenant_id);
+
+ALTER TABLE ONLY signal_types
+    ADD CONSTRAINT signal_types_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY signals
+    ADD CONSTRAINT signals_identity UNIQUE (provider_id, signal_type, idempotency_key, tenant_id);
+
+ALTER TABLE ONLY signals
+    ADD CONSTRAINT signals_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY slack_configurations
     ADD CONSTRAINT slack_configurations_pkey PRIMARY KEY (id);
@@ -10359,6 +11578,21 @@ ALTER TABLE ONLY webhooks
 ALTER TABLE ONLY webhooks
     ADD CONSTRAINT webhooks_uuid_key UNIQUE (uuid);
 
+ALTER TABLE ONLY zoekt_activation_counters
+    ADD CONSTRAINT zoekt_activation_counters_pkey PRIMARY KEY (tenant_id);
+
+ALTER TABLE ONLY zoekt_generations
+    ADD CONSTRAINT zoekt_generations_pkey PRIMARY KEY (repo_id, tenant_id);
+
+ALTER TABLE ONLY zoekt_index_history
+    ADD CONSTRAINT zoekt_index_history_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY zoekt_index_jobs
+    ADD CONSTRAINT zoekt_index_jobs_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY zoekt_replica_sessions
+    ADD CONSTRAINT zoekt_replica_sessions_pkey PRIMARY KEY (replica, tenant_id);
+
 ALTER TABLE ONLY zoekt_repos
     ADD CONSTRAINT zoekt_repos_pkey PRIMARY KEY (repo_id);
 
@@ -10436,6 +11670,14 @@ CREATE UNIQUE INDEX batch_change_agent_access_grants_active_owner_idx ON batch_c
 
 CREATE UNIQUE INDEX batch_change_agent_access_grants_active_user_idx ON batch_change_agent_access_grants USING btree (tenant_id, agent_id, user_id, relation) WHERE (revoked_at IS NULL);
 
+CREATE INDEX batch_change_agent_access_grants_expiring_idx ON batch_change_agent_access_grants USING btree (tenant_id, expires_at) WHERE ((relation = 'collaborator'::text) AND (revoked_at IS NULL) AND (expires_at IS NOT NULL));
+
+CREATE INDEX batch_change_agent_cleanup_jobs_agent_id_idx ON batch_change_agent_cleanup_jobs USING btree (agent_id, id, tenant_id);
+
+CREATE INDEX batch_change_agent_cleanup_jobs_dequeue_idx ON batch_change_agent_cleanup_jobs USING btree (queued_at, id, tenant_id) WHERE (state = ANY (ARRAY['queued'::text, 'errored'::text]));
+
+CREATE UNIQUE INDEX batch_change_agent_cleanup_jobs_unsettled_idx ON batch_change_agent_cleanup_jobs USING btree (tenant_id, agent_id) WHERE (state <> 'completed'::text);
+
 CREATE INDEX batch_change_agent_deepsearch_mappings_agent_idx ON batch_change_agent_deepsearch_conversation_mappings USING btree (tenant_id, batch_change_agent_id, created_at DESC);
 
 CREATE INDEX batch_change_agent_inbox_cursors_thread_id_idx ON batch_change_agent_inbox_cursors USING btree (thread_id, tenant_id);
@@ -10454,11 +11696,17 @@ CREATE INDEX batch_change_agent_jobs_trigger_entry_id_idx ON batch_change_agent_
 
 CREATE UNIQUE INDEX batch_change_agent_metered_changesets_sequence_idx ON batch_change_agent_metered_changesets USING btree (tenant_id, batch_change_id, merge_sequence);
 
+CREATE UNIQUE INDEX batch_change_agent_pending_inputs_thread_client_idx ON batch_change_agent_pending_inputs USING btree (tenant_id, thread_id, client_id);
+
 CREATE INDEX batch_change_agent_publication_grants_agent_scope_idx ON batch_change_agent_publication_grants USING btree (tenant_id, user_id, agent_id) WHERE (agent_id IS NOT NULL);
 
 CREATE INDEX batch_change_agent_publication_grants_tool_approval_id_idx ON batch_change_agent_publication_grants USING btree (tool_approval_id) WHERE (tool_approval_id IS NOT NULL);
 
 CREATE UNIQUE INDEX batch_change_agent_publication_grants_user_scope_idx ON batch_change_agent_publication_grants USING btree (tenant_id, user_id) WHERE (agent_id IS NULL);
+
+CREATE INDEX batch_change_agent_queued_messages_author_idx ON batch_change_agent_queued_messages USING btree (tenant_id, author_user_id);
+
+CREATE INDEX batch_change_agent_queued_messages_thread_idx ON batch_change_agent_queued_messages USING btree (tenant_id, thread_id, id);
 
 CREATE INDEX batch_change_agent_refusals_entry_tool_idx ON batch_change_agent_refusals USING btree (tenant_id, thread_entry_id, tool_name);
 
@@ -10468,7 +11716,7 @@ CREATE INDEX batch_change_agent_secret_grants_executor_secret_id_idx ON batch_ch
 
 CREATE UNIQUE INDEX batch_change_agent_secret_grants_user_scope_idx ON batch_change_agent_secret_grants USING btree (tenant_id, user_id, executor_secret_id) WHERE (agent_id IS NULL);
 
-CREATE UNIQUE INDEX batch_change_agent_spec_drafts_agent_version_idx ON batch_change_agent_spec_drafts USING btree (tenant_id, agent_id, version);
+CREATE UNIQUE INDEX batch_change_agent_spec_drafts_agent_version_idx ON batch_change_agent_spec_drafts USING btree (agent_id, version, tenant_id);
 
 CREATE INDEX batch_change_agent_spec_drafts_materialized_idx ON batch_change_agent_spec_drafts USING btree (materialized_batch_spec_id, tenant_id);
 
@@ -10498,15 +11746,19 @@ CREATE UNIQUE INDEX batch_change_agents_tenant_rand_id_idx ON batch_change_agent
 
 CREATE UNIQUE INDEX batch_change_agents_tenant_read_token_idx ON batch_change_agents USING btree (tenant_id, read_token);
 
+CREATE INDEX batch_changes_closed_by_agent_cleanup_id_idx ON batch_changes USING btree (closed_by_agent_cleanup_id, tenant_id) WHERE (closed_by_agent_cleanup_id IS NOT NULL);
+
 CREATE INDEX batch_changes_coding_agent_entitlement_usage_entitlement_id_idx ON batch_changes_coding_agent_entitlement_usage USING btree (entitlement_id);
 
 CREATE INDEX batch_changes_coding_agent_entitlement_usage_user_id_idx ON batch_changes_coding_agent_entitlement_usage USING btree (user_id);
+
+CREATE INDEX batch_changes_execd_step_cache_entries_result_object_key_idx ON batch_changes_execd_step_cache_entries USING btree (tenant_id, result_object_key);
 
 CREATE INDEX batch_changes_namespace_org_id ON batch_changes USING btree (namespace_org_id);
 
 CREATE INDEX batch_changes_namespace_user_id ON batch_changes USING btree (namespace_user_id);
 
-CREATE UNIQUE INDEX batch_changes_one_active_agent_idx ON batch_changes USING btree (tenant_id, agent_id) WHERE (agent_id IS NOT NULL);
+CREATE UNIQUE INDEX batch_changes_one_active_agent_idx ON batch_changes USING btree (agent_id, tenant_id) WHERE (agent_id IS NOT NULL);
 
 CREATE INDEX batch_changes_published_changesets_entitlement_usage_entitlemen ON batch_changes_published_changesets_entitlement_usage USING btree (entitlement_id);
 
@@ -10546,6 +11798,8 @@ CREATE INDEX batch_spec_workspaces_batch_spec_id_id ON batch_spec_workspaces USI
 
 CREATE INDEX batch_spec_workspaces_changeset_spec_ids_gin_idx ON batch_spec_workspaces USING gin (changeset_spec_ids);
 
+CREATE INDEX batch_specs_batch_change_id_idx ON batch_specs USING btree (batch_change_id, tenant_id) WHERE (batch_change_id IS NOT NULL);
+
 CREATE UNIQUE INDEX batch_specs_unique_rand_id ON batch_specs USING btree (rand_id, tenant_id);
 
 CREATE INDEX bitbucket_project_permissions_dequeue_order_idx ON explicit_permissions_bitbucket_projects_jobs USING btree (id) INCLUDE (process_after, finished_at) WHERE (state = ANY (ARRAY['queued'::text, 'errored'::text]));
@@ -10554,17 +11808,57 @@ CREATE INDEX cached_available_indexers_num_events ON cached_available_indexers U
 
 CREATE INDEX change_request_analysis_jobs_dequeue_idx ON change_request_analysis_jobs USING btree (tenant_id, state, process_after, queued_at, id) WHERE (state = ANY (ARRAY['queued'::text, 'errored'::text]));
 
-CREATE INDEX change_request_analysis_jobs_history_idx ON change_request_analysis_jobs USING btree (tenant_id, change_request_id, id DESC);
+CREATE INDEX change_request_analysis_jobs_history_lookup_idx ON change_request_analysis_jobs USING btree (change_request_id, id DESC, tenant_id);
 
-CREATE INDEX change_request_analysis_jobs_snapshot_idx ON change_request_analysis_jobs USING btree (tenant_id, change_request_id, base_oid, head_oid, id DESC);
+CREATE INDEX change_request_analysis_jobs_snapshot_lookup_idx ON change_request_analysis_jobs USING btree (change_request_id, base_oid, head_oid, id DESC, tenant_id);
 
-CREATE INDEX change_request_chat_messages_change_request_idx ON change_request_chat_messages USING btree (tenant_id, change_request_id, id);
+CREATE INDEX change_request_comment_push_jobs_comment_idx ON change_request_comment_push_jobs USING btree (comment_id);
+
+CREATE INDEX change_request_comment_push_jobs_dequeue_idx ON change_request_comment_push_jobs USING btree (tenant_id, state, process_after, queued_at, id) WHERE (state = ANY (ARRAY['queued'::text, 'errored'::text]));
+
+CREATE UNIQUE INDEX change_request_comment_reactions_account ON change_request_comment_reactions USING btree (comment_id, author_account_id, emoji, tenant_id) WHERE (author_account_id IS NOT NULL);
+
+CREATE INDEX change_request_comment_reactions_user_id ON change_request_comment_reactions USING btree (user_id, tenant_id);
+
+CREATE INDEX change_request_comment_threads_chronological ON change_request_comment_threads USING btree (change_request_id, created_at, id, tenant_id);
+
+CREATE UNIQUE INDEX change_request_comment_threads_remote ON change_request_comment_threads USING btree (change_request_id, remote_node_id, tenant_id) WHERE (remote_node_id IS NOT NULL);
+
+CREATE INDEX change_request_comments_author_user ON change_request_comments USING btree (author_user_id, tenant_id) WHERE (author_user_id IS NOT NULL);
+
+CREATE INDEX change_request_comments_change_request ON change_request_comments USING btree (change_request_id, tenant_id);
+
+CREATE UNIQUE INDEX change_request_comments_idempotency_key ON change_request_comments USING btree (change_request_id, author_user_id, idempotency_key, tenant_id) WHERE (idempotency_key IS NOT NULL);
+
+CREATE UNIQUE INDEX change_request_comments_remote_database_id ON change_request_comments USING btree (change_request_id, remote_type, remote_full_database_id, tenant_id) WHERE (remote_full_database_id IS NOT NULL);
+
+CREATE UNIQUE INDEX change_request_comments_remote_node ON change_request_comments USING btree (change_request_id, remote_node_id, tenant_id) WHERE (remote_node_id IS NOT NULL);
+
+CREATE INDEX change_request_comments_thread ON change_request_comments USING btree (thread_id, created_at, id, tenant_id);
 
 CREATE INDEX change_request_deepsearch_conversations_change_request_idx ON change_request_deepsearch_conversations USING btree (tenant_id, change_request_id);
+
+CREATE INDEX change_request_discussion_reads_user_id ON change_request_discussion_reads USING btree (user_id, tenant_id);
+
+CREATE INDEX change_request_labels_label_idx ON change_request_labels USING btree (label_id, change_request_id, tenant_id);
+
+CREATE INDEX change_request_mention_notification_jobs_change_request_idx ON change_request_mention_notification_jobs USING btree (change_request_id);
+
+CREATE INDEX change_request_mention_notification_jobs_dequeue_idx ON change_request_mention_notification_jobs USING btree (tenant_id, state, process_after, queued_at, id) WHERE (state = ANY (ARRAY['queued'::text, 'errored'::text]));
+
+CREATE INDEX change_request_mention_notification_jobs_mentioned_user_idx ON change_request_mention_notification_jobs USING btree (mentioned_user_id);
 
 CREATE INDEX change_request_reports_creator_idx ON change_request_reports USING btree (tenant_id, change_request_id, user_id, id DESC);
 
 CREATE INDEX change_request_reports_dequeue_idx ON change_request_reports USING btree (state, process_after, queued_at, id, tenant_id) WHERE (state = ANY (ARRAY['queued'::text, 'errored'::text]));
+
+CREATE INDEX change_request_reports_parent_idx ON change_request_reports USING btree (tenant_id, parent_report_id, id) WHERE (parent_report_id IS NOT NULL);
+
+CREATE INDEX change_request_reports_user_idx ON change_request_reports USING btree (tenant_id, user_id, id DESC);
+
+CREATE INDEX change_request_repository_labels_label_idx ON change_request_repository_labels USING btree (label_id, tenant_id);
+
+CREATE INDEX change_request_repository_labels_repo_id_idx ON change_request_repository_labels USING btree (repo_id);
 
 CREATE INDEX change_request_requested_teams_team_idx ON change_request_requested_teams USING btree (tenant_id, team_id, change_request_id);
 
@@ -10573,6 +11867,8 @@ CREATE INDEX change_request_review_notification_jobs_change_request_idx ON chang
 CREATE INDEX change_request_review_notification_jobs_dequeue_idx ON change_request_review_notification_jobs USING btree (tenant_id, state, process_after, queued_at, id) WHERE (state = ANY (ARRAY['queued'::text, 'errored'::text]));
 
 CREATE INDEX change_request_review_threads_chronological ON change_request_review_threads USING btree (tenant_id, change_request_id, created_at, external_id);
+
+CREATE INDEX change_request_reviewers_requested_idx ON change_request_reviewers USING btree (account_external_id, change_request_id, tenant_id) WHERE requested;
 
 CREATE INDEX change_request_search_index_search_text_trgm_idx ON change_request_search_index USING gin (search_text gin_trgm_ops);
 
@@ -10590,9 +11886,11 @@ CREATE INDEX change_requests_author_login_idx ON change_requests USING btree (te
 
 CREATE INDEX change_requests_created_at_idx ON change_requests USING btree (tenant_id, external_created_at, id);
 
-CREATE INDEX change_requests_head_sha_idx ON change_requests USING btree (tenant_id, external_service_type, code_host_url, external_repository_id, head_sha);
+CREATE INDEX change_requests_head_sha_lookup_idx ON change_requests USING btree (external_service_type, code_host_url, external_repository_id, head_sha, tenant_id);
 
 CREATE INDEX change_requests_repo_id_idx ON change_requests USING btree (repo_id);
+
+CREATE INDEX change_requests_repository_author_idx ON change_requests USING btree (external_service_type, code_host_url, external_repository_id, author_external_id, external_created_at DESC, id DESC, tenant_id);
 
 CREATE INDEX change_requests_requested_reviewers_idx ON change_requests USING gin (requested_reviewers);
 
@@ -10625,6 +11923,8 @@ CREATE UNIQUE INDEX changeset_hook_jobs_dedup_without_oid ON changeset_hook_jobs
 CREATE INDEX changeset_hook_jobs_dequeue_idx ON changeset_hook_jobs USING btree (state, process_after);
 
 CREATE INDEX changeset_hook_jobs_dequeue_order_idx ON changeset_hook_jobs USING btree (priority DESC, COALESCE(process_after, queued_at), id, tenant_id);
+
+CREATE INDEX changeset_jobs_batch_change_id_idx ON changeset_jobs USING btree (batch_change_id, tenant_id);
 
 CREATE INDEX changeset_jobs_bulk_group_idx ON changeset_jobs USING btree (bulk_group);
 
@@ -10676,7 +11976,7 @@ CREATE INDEX changesets_external_title_idx ON changesets USING btree (external_t
 
 CREATE INDEX changesets_last_pushed_spec_id ON changesets USING btree (last_pushed_spec_id) WHERE (last_pushed_spec_id IS NOT NULL);
 
-CREATE INDEX changesets_owned_by_batch_change_id ON changesets USING btree (tenant_id, owned_by_batch_change_id) WHERE (owned_by_batch_change_id IS NOT NULL);
+CREATE INDEX changesets_owned_by_batch_change_id ON changesets USING btree (owned_by_batch_change_id, tenant_id) WHERE (owned_by_batch_change_id IS NOT NULL);
 
 CREATE INDEX changesets_previous_spec_id ON changesets USING btree (previous_spec_id) WHERE (previous_spec_id IS NOT NULL);
 
@@ -10725,6 +12025,16 @@ CREATE INDEX codeintel_destination_write_history_finished_at ON codeintel_destin
 CREATE INDEX codeintel_destination_write_history_upload_id ON codeintel_destination_write_history USING btree (tenant_id, upload_id, id);
 
 CREATE INDEX codeintel_destination_write_jobs_dequeue ON codeintel_destination_write_jobs USING btree (tenant_id, process_after, id) WHERE (state = 'queued'::text);
+
+CREATE INDEX codeintel_indexing_agent_run_steps_run_id_idx ON codeintel_indexing_agent_run_steps USING btree (tenant_id, run_id, id);
+
+CREATE UNIQUE INDEX codeintel_indexing_agent_runs_active_repository_key ON codeintel_indexing_agent_runs USING btree (tenant_id, repository_id) WHERE (state = ANY (ARRAY['queued'::text, 'processing'::text, 'errored'::text]));
+
+CREATE INDEX codeintel_indexing_agent_runs_dequeue_idx ON codeintel_indexing_agent_runs USING btree (tenant_id, state, process_after, queued_at, id) WHERE (state = ANY (ARRAY['queued'::text, 'errored'::text]));
+
+CREATE INDEX codeintel_indexing_agent_runs_outcome_idx ON codeintel_indexing_agent_runs USING btree (tenant_id, outcome, id DESC);
+
+CREATE INDEX codeintel_indexing_agent_runs_repository_id_idx ON codeintel_indexing_agent_runs USING btree (tenant_id, repository_id, id DESC);
 
 CREATE UNIQUE INDEX codeintel_langugage_support_requests_user_id_language ON codeintel_langugage_support_requests USING btree (user_id, language_id, tenant_id);
 
@@ -10920,7 +12230,15 @@ CASE
     ELSE LEAST(power((2)::double precision, (LEAST(failed_fetch_attempts, 16))::double precision), (2048)::double precision)
 END)), '08:00:00'::interval))) DESC, repo_id);
 
+CREATE INDEX idp_authorize_codes_active_session_idx ON idp_authorize_codes USING btree (session_id, tenant_id) WHERE (active = true);
+
+CREATE INDEX idp_id_tokens_active_session_idx ON idp_id_tokens USING btree (session_id, tenant_id) WHERE (deleted_at IS NULL);
+
 CREATE INDEX idp_secrets_tenant_id_idx ON idp_secrets USING btree (tenant_id);
+
+CREATE INDEX idp_sessions_client_subject_idx ON idp_sessions USING btree (client_id, ((claims ->> 'sub'::text)), tenant_id);
+
+CREATE INDEX idp_tokens_active_session_idx ON idp_tokens USING btree (session_id, tenant_id) WHERE (active = true);
 
 CREATE UNIQUE INDEX idp_user_consents_unique_active ON idp_user_consents USING btree (tenant_id, user_id, client_id) WHERE (revoked_at IS NULL);
 
@@ -11056,6 +12374,8 @@ CREATE INDEX metering_events_export_queue_created_at_idx ON metering_events_expo
 
 CREATE INDEX metering_events_export_queue_export_order_idx ON metering_events_export_queue USING btree (created_at, id) WHERE (exported_at IS NULL);
 
+CREATE INDEX monthly_active_users_month_id ON monthly_active_users USING btree (month, id);
+
 CREATE INDEX notebook_stars_user_id_idx ON notebook_stars USING btree (user_id);
 
 CREATE INDEX notebooks_blocks_tsvector_idx ON notebooks USING gin (blocks_tsvector);
@@ -11069,6 +12389,10 @@ CREATE INDEX notebooks_title_trgm_idx ON notebooks USING gin (title gin_trgm_ops
 CREATE INDEX notification_email_jobs_dequeue_idx ON notification_email_jobs USING btree (tenant_id, state, process_after, queued_at, id) WHERE (state = ANY (ARRAY['queued'::text, 'errored'::text]));
 
 CREATE INDEX notification_email_jobs_notification_id_idx ON notification_email_jobs USING btree (notification_id, tenant_id);
+
+CREATE INDEX notifications_active_site_occurrence_idx ON notifications USING btree (tenant_id, last_occurred_at DESC, id DESC) WHERE ((dismissed_at IS NULL) AND (user_id IS NULL));
+
+CREATE INDEX notifications_active_user_occurrence_idx ON notifications USING btree (user_id, last_occurred_at DESC, id DESC, tenant_id) WHERE ((dismissed_at IS NULL) AND (user_id IS NOT NULL));
 
 CREATE INDEX notifications_tenant_active_idx ON notifications USING btree (tenant_id) WHERE (dismissed_at IS NULL);
 
@@ -11234,17 +12558,21 @@ CREATE INDEX repository_blocks_locations_idx ON repository_blocks USING gin (rep
 
 CREATE UNIQUE INDEX repository_fetch_history_repo_update_job_id ON repository_fetch_history USING btree (tenant_id, repo_update_job_id) WHERE (repo_update_job_id IS NOT NULL);
 
-CREATE INDEX repository_fetch_history_repository_id ON repository_fetch_history USING btree (tenant_id, repository_id, started_at DESC, id DESC);
+CREATE INDEX repository_fetch_history_repository_id ON repository_fetch_history USING btree (repository_id, started_at DESC, id DESC, tenant_id);
 
-CREATE INDEX repository_fetch_history_started_at ON repository_fetch_history USING btree (tenant_id, started_at DESC, id DESC);
+CREATE INDEX repository_fetch_history_started_at ON repository_fetch_history USING btree (started_at DESC, id DESC, tenant_id);
 
-CREATE INDEX repository_fetch_history_telemetry_unexported ON repository_fetch_history USING btree (tenant_id, id) WHERE (telemetry_exported_at IS NULL);
+CREATE INDEX repository_fetch_history_telemetry_unexported ON repository_fetch_history USING btree (id, tenant_id) WHERE (telemetry_exported_at IS NULL);
+
+CREATE INDEX resource_permissions_user_id_idx ON resource_permissions USING btree (tenant_id, user_id, resource_type, resource_id);
 
 CREATE INDEX review_repository_sync_jobs_dequeue_idx ON review_repository_sync_jobs USING btree (tenant_id, state, process_after, queued_at, id) WHERE (state = ANY (ARRAY['queued'::text, 'errored'::text]));
 
 CREATE INDEX review_repository_sync_jobs_history_idx ON review_repository_sync_jobs USING btree (tenant_id, github_app_id, external_repository_id, pull_request_number, started_at DESC);
 
 CREATE UNIQUE INDEX review_repository_sync_jobs_pending_idx ON review_repository_sync_jobs USING btree (tenant_id, github_app_id, external_repository_id, pull_request_number) WHERE ((state = 'queued'::text) AND (num_resets = 0));
+
+CREATE INDEX sams_session_mappings_expires_at ON sams_session_mappings USING btree (expires_at, tenant_id);
 
 CREATE INDEX scip_nearest_uploads_links_repository_ancestor_commit ON scip_nearest_uploads_links USING btree (repository_id, ancestor_commit_bytea, commit_bytea) INCLUDE (tenant_id);
 
@@ -11302,6 +12630,36 @@ CREATE INDEX settings_org_id_idx ON settings USING btree (org_id);
 
 CREATE INDEX settings_user_id_idx ON settings USING btree (user_id);
 
+CREATE INDEX signal_facets_number_idx ON signal_facets USING btree (signal_type, key, value_number, tenant_id) WHERE (value_number IS NOT NULL);
+
+CREATE INDEX signal_facets_text_idx ON signal_facets USING btree (signal_type, key, value_text, tenant_id) WHERE (value_text IS NOT NULL);
+
+CREATE INDEX signal_facets_time_idx ON signal_facets USING btree (signal_type, key, value_time, tenant_id) WHERE (value_time IS NOT NULL);
+
+CREATE UNIQUE INDEX signal_providers_name ON signal_providers USING btree (kind, name, tenant_id) WHERE (deleted_at IS NULL);
+
+CREATE INDEX signal_revisions_generation_idx ON signal_revisions USING btree (generation, tenant_id);
+
+CREATE INDEX signal_revisions_provider_idx ON signal_revisions USING btree (provider_id, tenant_id, generation);
+
+CREATE INDEX signal_revisions_pushed_by_idx ON signal_revisions USING btree (pushed_by) WHERE (pushed_by IS NOT NULL);
+
+CREATE INDEX signal_revisions_signal_idx ON signal_revisions USING btree (signal_id, id, tenant_id);
+
+CREATE INDEX signal_subjects_key_idx ON signal_subjects USING btree (ecosystem, subject_key, tenant_id, signal_id);
+
+CREATE INDEX signal_terms_term_idx ON signal_terms USING btree (term, tenant_id, generation);
+
+CREATE INDEX signals_generation_idx ON signals USING btree (generation, tenant_id);
+
+CREATE INDEX signals_key_idx ON signals USING btree (idempotency_key, tenant_id);
+
+CREATE INDEX signals_repo_idx ON signals USING btree (repo_id, tenant_id) WHERE (repo_id IS NOT NULL);
+
+CREATE INDEX signals_type_idx ON signals USING btree (signal_type, tenant_id, generation);
+
+CREATE INDEX signals_updated_at_idx ON signals USING btree (updated_at, tenant_id);
+
 CREATE UNIQUE INDEX slack_configurations_unique_tenant_team ON slack_configurations USING btree (tenant_id, team_id);
 
 CREATE INDEX slack_conversation_mappings_channel_thread_idx ON slack_conversation_mappings USING btree (tenant_id, slack_channel, slack_thread_ts, created_at DESC);
@@ -11334,13 +12692,13 @@ CREATE INDEX telemetry_events_export_queue_export_order ON telemetry_events_expo
 
 CREATE UNIQUE INDEX unique_entitlement_type_default_idx ON entitlements USING btree (type, tenant_id) WHERE is_default;
 
-CREATE UNIQUE INDEX unique_resource_permission ON namespace_permissions USING btree (namespace, resource_id, user_id);
-
 CREATE UNIQUE INDEX unique_role_name ON roles USING btree (name, tenant_id);
 
 CREATE INDEX user_credentials_credential_idx ON user_credentials USING btree (((encryption_key_id = ANY (ARRAY[''::text, 'previously-migrated'::text]))));
 
 CREATE UNIQUE INDEX user_emails_user_id_is_primary_idx ON user_emails USING btree (user_id, is_primary) WHERE (is_primary = true);
+
+CREATE INDEX user_external_accounts_account_id ON user_external_accounts USING btree (account_id) WHERE (deleted_at IS NULL);
 
 CREATE INDEX user_external_accounts_user_id ON user_external_accounts USING btree (user_id) WHERE (deleted_at IS NULL);
 
@@ -11348,9 +12706,9 @@ CREATE UNIQUE INDEX user_external_accounts_user_id_scim_service_type ON user_ext
 
 CREATE UNIQUE INDEX user_external_accounts_user_kind ON user_external_accounts USING btree (tenant_id, user_id, service_type, service_id, client_id, account_id, kind) WHERE (deleted_at IS NULL);
 
-CREATE INDEX user_repo_permissions_repo_id_user_id_idx ON user_repo_permissions USING btree (repo_id, user_id);
+CREATE INDEX user_repo_permissions_api_repo_id_user_id_idx ON user_repo_permissions USING btree (repo_id, user_id) WHERE (source = 'api'::text);
 
-CREATE INDEX user_repo_permissions_source_idx ON user_repo_permissions USING btree (source);
+CREATE INDEX user_repo_permissions_repo_id_user_id_idx ON user_repo_permissions USING btree (repo_id, user_id);
 
 CREATE UNIQUE INDEX user_repo_permissions_unrestricted_unique_idx ON user_repo_permissions USING btree (repo_id) WHERE (user_id IS NULL);
 
@@ -11379,6 +12737,26 @@ CREATE INDEX webhook_logs_external_service_id_idx ON webhook_logs USING btree (e
 CREATE INDEX webhook_logs_received_at_idx ON webhook_logs USING btree (received_at);
 
 CREATE INDEX webhook_logs_status_code_idx ON webhook_logs USING btree (status_code);
+
+CREATE INDEX zoekt_generations_activation_seq_idx ON zoekt_generations USING btree (activation_seq, tenant_id);
+
+CREATE INDEX zoekt_generations_pending_idx ON zoekt_generations USING btree (slot, tenant_id) WHERE (active_generation IS DISTINCT FROM generation);
+
+CREATE INDEX zoekt_generations_slot_idx ON zoekt_generations USING btree (slot, tenant_id);
+
+CREATE UNIQUE INDEX zoekt_index_history_job_id ON zoekt_index_history USING btree (tenant_id, job_id);
+
+CREATE INDEX zoekt_index_history_repo_idx ON zoekt_index_history USING btree (repo_id, id, tenant_id);
+
+CREATE INDEX zoekt_index_history_started_at ON zoekt_index_history USING btree (started_at DESC, id DESC, tenant_id);
+
+CREATE INDEX zoekt_index_history_telemetry_unexported ON zoekt_index_history USING btree (id, tenant_id) WHERE (telemetry_exported_at IS NULL);
+
+CREATE INDEX zoekt_index_jobs_dequeue_idx ON zoekt_index_jobs USING btree (state, process_after);
+
+CREATE INDEX zoekt_index_jobs_dequeue_order_idx ON zoekt_index_jobs USING btree (priority DESC, COALESCE(process_after, queued_at), id, tenant_id) WHERE (state = ANY (ARRAY['queued'::text, 'errored'::text]));
+
+CREATE UNIQUE INDEX zoekt_index_jobs_one_concurrent_per_repo ON zoekt_index_jobs USING btree (repo_id, tenant_id) WHERE (state = ANY (ARRAY['queued'::text, 'processing'::text, 'errored'::text]));
 
 CREATE INDEX zoekt_repos_index_status ON zoekt_repos USING btree (index_status);
 
@@ -11427,6 +12805,8 @@ CREATE TRIGGER trig_recalc_repo_statistics_on_repo_delete AFTER DELETE ON repo R
 CREATE TRIGGER trig_recalc_repo_statistics_on_repo_insert AFTER INSERT ON repo REFERENCING NEW TABLE AS newtab FOR EACH STATEMENT EXECUTE FUNCTION recalc_repo_statistics_on_repo_insert();
 
 CREATE TRIGGER trig_recalc_repo_statistics_on_repo_update AFTER UPDATE ON repo REFERENCING OLD TABLE AS oldtab NEW TABLE AS newtab FOR EACH STATEMENT EXECUTE FUNCTION recalc_repo_statistics_on_repo_update();
+
+CREATE TRIGGER trigger_batch_change_agent_access_grants_sync AFTER INSERT OR UPDATE OF revoked_at, expires_at, expiry_reminded_for ON batch_change_agent_access_grants FOR EACH ROW EXECUTE FUNCTION func_batch_change_agent_access_grants_sync();
 
 CREATE TRIGGER trigger_codeintel_destination_deleted_uploads AFTER DELETE ON scip_uploads REFERENCING OLD TABLE AS old FOR EACH STATEMENT EXECUTE FUNCTION func_codeintel_destination_deleted_uploads();
 
@@ -11537,11 +12917,20 @@ ALTER TABLE ONLY batch_change_agent_access_grants
 ALTER TABLE ONLY batch_change_agent_action_receipts
     ADD CONSTRAINT batch_change_agent_action_receipts_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES batch_change_agents(id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY batch_change_agent_cleanup_jobs
+    ADD CONSTRAINT batch_change_agent_cleanup_jobs_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES batch_change_agents(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY batch_change_agent_cleanup_jobs
+    ADD CONSTRAINT batch_change_agent_cleanup_jobs_requested_by_user_id_fkey FOREIGN KEY (requested_by_user_id) REFERENCES users(id) ON DELETE SET NULL;
+
 ALTER TABLE ONLY batch_change_agent_deepsearch_conversation_mappings
     ADD CONSTRAINT batch_change_agent_deepsearch_c_deepsearch_conversation_id_fkey FOREIGN KEY (deepsearch_conversation_id) REFERENCES deepsearch_conversations(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY batch_change_agent_deepsearch_conversation_mappings
     ADD CONSTRAINT batch_change_agent_deepsearch_conver_batch_change_agent_id_fkey FOREIGN KEY (batch_change_agent_id) REFERENCES batch_change_agents(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY batch_change_agent_grant_expiry_reminders
+    ADD CONSTRAINT batch_change_agent_grant_expiry_reminders_grant_id_fkey FOREIGN KEY (grant_id) REFERENCES resource_permissions(id) ON DELETE CASCADE DEFERRABLE;
 
 ALTER TABLE ONLY batch_change_agent_inbox_cursors
     ADD CONSTRAINT batch_change_agent_inbox_cursors_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES batch_change_agents(id) ON DELETE CASCADE;
@@ -11561,6 +12950,18 @@ ALTER TABLE ONLY batch_change_agent_jobs
 ALTER TABLE ONLY batch_change_agent_jobs
     ADD CONSTRAINT batch_change_agent_jobs_trigger_entry_id_fkey FOREIGN KEY (trigger_entry_id) REFERENCES batch_change_agent_thread_entries(id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY batch_change_agent_pending_inputs
+    ADD CONSTRAINT batch_change_agent_pending_inputs_author_user_id_fkey FOREIGN KEY (author_user_id) REFERENCES users(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY batch_change_agent_pending_inputs
+    ADD CONSTRAINT batch_change_agent_pending_inputs_recorded_entry_id_fkey FOREIGN KEY (recorded_entry_id) REFERENCES batch_change_agent_thread_entries(id);
+
+ALTER TABLE ONLY batch_change_agent_pending_inputs
+    ADD CONSTRAINT batch_change_agent_pending_inputs_target_entry_id_fkey FOREIGN KEY (target_entry_id) REFERENCES batch_change_agent_thread_entries(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY batch_change_agent_pending_inputs
+    ADD CONSTRAINT batch_change_agent_pending_inputs_thread_id_fkey FOREIGN KEY (thread_id) REFERENCES batch_change_agent_threads(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY batch_change_agent_publication_grants
     ADD CONSTRAINT batch_change_agent_publication_grants_agent_id_fkey FOREIGN KEY (agent_id) REFERENCES batch_change_agents(id) ON DELETE CASCADE;
 
@@ -11569,6 +12970,12 @@ ALTER TABLE ONLY batch_change_agent_publication_grants
 
 ALTER TABLE ONLY batch_change_agent_publication_grants
     ADD CONSTRAINT batch_change_agent_publication_grants_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY batch_change_agent_queued_messages
+    ADD CONSTRAINT batch_change_agent_queued_messages_author_user_id_fkey FOREIGN KEY (author_user_id) REFERENCES users(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY batch_change_agent_queued_messages
+    ADD CONSTRAINT batch_change_agent_queued_messages_thread_id_fkey FOREIGN KEY (thread_id) REFERENCES batch_change_agent_threads(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY batch_change_agent_refusals
     ADD CONSTRAINT batch_change_agent_refusals_thread_entry_id_fkey FOREIGN KEY (thread_entry_id) REFERENCES batch_change_agent_thread_entries(id) ON DELETE CASCADE;
@@ -11628,6 +13035,12 @@ ALTER TABLE ONLY batch_change_agent_wake_jobs
     ADD CONSTRAINT batch_change_agent_wake_jobs_thread_id_fkey FOREIGN KEY (thread_id) REFERENCES batch_change_agent_threads(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY batch_change_agents
+    ADD CONSTRAINT batch_change_agents_creator_user_id_fkey FOREIGN KEY (creator_user_id) REFERENCES users(id) ON DELETE SET NULL DEFERRABLE;
+
+ALTER TABLE ONLY batch_change_agents
+    ADD CONSTRAINT batch_change_agents_lifecycle_changed_by_user_id_fkey FOREIGN KEY (lifecycle_changed_by_user_id) REFERENCES users(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY batch_change_agents
     ADD CONSTRAINT batch_change_agents_owner_user_id_fkey FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY batch_change_agents
@@ -11639,6 +13052,9 @@ ALTER TABLE ONLY batch_changes
 ALTER TABLE ONLY batch_changes
     ADD CONSTRAINT batch_changes_batch_spec_id_fkey FOREIGN KEY (batch_spec_id) REFERENCES batch_specs(id) DEFERRABLE;
 
+ALTER TABLE ONLY batch_changes
+    ADD CONSTRAINT batch_changes_closed_by_agent_cleanup_id_fkey FOREIGN KEY (closed_by_agent_cleanup_id) REFERENCES batch_change_agent_cleanup_jobs(id) ON DELETE SET NULL;
+
 ALTER TABLE ONLY batch_changes_coding_agent_entitlement_usage
     ADD CONSTRAINT batch_changes_coding_agent_entitlement_usag_entitlement_id_fkey FOREIGN KEY (entitlement_id) REFERENCES entitlements(id) ON DELETE CASCADE;
 
@@ -11647,6 +13063,9 @@ ALTER TABLE ONLY batch_changes_coding_agent_entitlement_usage
 
 ALTER TABLE ONLY batch_changes_coding_agent_entitlement_usage
     ADD CONSTRAINT batch_changes_coding_agent_entitlement_usage_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY batch_changes_execd_step_cache_entries
+    ADD CONSTRAINT batch_changes_execd_step_cache_entries_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE DEFERRABLE;
 
 ALTER TABLE ONLY batch_changes
     ADD CONSTRAINT batch_changes_initial_applier_id_fkey FOREIGN KEY (creator_id) REFERENCES users(id) ON DELETE SET NULL DEFERRABLE;
@@ -11690,6 +13109,9 @@ ALTER TABLE ONLY batch_spec_workspace_execution_events
 ALTER TABLE ONLY batch_spec_workspace_execution_jobs
     ADD CONSTRAINT batch_spec_workspace_execution_job_batch_spec_workspace_id_fkey FOREIGN KEY (batch_spec_workspace_id) REFERENCES batch_spec_workspaces(id) ON DELETE CASCADE DEFERRABLE;
 
+ALTER TABLE ONLY batch_spec_workspace_execution_job_steps
+    ADD CONSTRAINT batch_spec_workspace_execution_job_steps_job_id_fkey FOREIGN KEY (job_id) REFERENCES batch_spec_workspace_execution_jobs(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY batch_spec_workspace_execution_last_dequeues
     ADD CONSTRAINT batch_spec_workspace_execution_last_dequeues_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;
 
@@ -11711,14 +13133,29 @@ ALTER TABLE ONLY batch_specs
 ALTER TABLE ONLY change_request_analysis_jobs
     ADD CONSTRAINT change_request_analysis_jobs_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
 
-ALTER TABLE ONLY change_request_chat_messages
-    ADD CONSTRAINT change_request_chat_messages_author_user_id_fkey FOREIGN KEY (author_user_id) REFERENCES users(id) ON DELETE SET NULL;
-
-ALTER TABLE ONLY change_request_chat_messages
-    ADD CONSTRAINT change_request_chat_messages_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
-
 ALTER TABLE ONLY change_request_ci
     ADD CONSTRAINT change_request_ci_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY change_request_comment_push_jobs
+    ADD CONSTRAINT change_request_comment_push_jobs_comment_id_fkey FOREIGN KEY (comment_id) REFERENCES change_request_comments(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY change_request_comment_reactions
+    ADD CONSTRAINT change_request_comment_reactions_comment_id_fkey FOREIGN KEY (comment_id) REFERENCES change_request_comments(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY change_request_comment_reactions
+    ADD CONSTRAINT change_request_comment_reactions_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY change_request_comment_threads
+    ADD CONSTRAINT change_request_comment_threads_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY change_request_comments
+    ADD CONSTRAINT change_request_comments_author_user_id_fkey FOREIGN KEY (author_user_id) REFERENCES users(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY change_request_comments
+    ADD CONSTRAINT change_request_comments_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY change_request_comments
+    ADD CONSTRAINT change_request_comments_thread_id_fkey FOREIGN KEY (thread_id) REFERENCES change_request_comment_threads(id) ON DELETE RESTRICT;
 
 ALTER TABLE ONLY change_request_deepsearch_conversations
     ADD CONSTRAINT change_request_deepsearch_conve_deepsearch_conversation_id_fkey FOREIGN KEY (deepsearch_conversation_id) REFERENCES deepsearch_conversations(id) ON DELETE CASCADE;
@@ -11726,14 +13163,44 @@ ALTER TABLE ONLY change_request_deepsearch_conversations
 ALTER TABLE ONLY change_request_deepsearch_conversations
     ADD CONSTRAINT change_request_deepsearch_conversations_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY change_request_discussion_reads
+    ADD CONSTRAINT change_request_discussion_reads_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY change_request_discussion_reads
+    ADD CONSTRAINT change_request_discussion_reads_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY change_request_file_groupings
     ADD CONSTRAINT change_request_file_groupings_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY change_request_labels
+    ADD CONSTRAINT change_request_labels_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY change_request_labels
+    ADD CONSTRAINT change_request_labels_label_id_fkey FOREIGN KEY (label_id) REFERENCES change_request_label_names(id);
+
+ALTER TABLE ONLY change_request_mention_notification_jobs
+    ADD CONSTRAINT change_request_mention_notification_jobs_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY change_request_mention_notification_jobs
+    ADD CONSTRAINT change_request_mention_notification_jobs_comment_id_fkey FOREIGN KEY (comment_id) REFERENCES change_request_comments(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY change_request_mention_notification_jobs
+    ADD CONSTRAINT change_request_mention_notification_jobs_mentioned_user_id_fkey FOREIGN KEY (mentioned_user_id) REFERENCES users(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY change_request_reports
     ADD CONSTRAINT change_request_reports_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY change_request_reports
+    ADD CONSTRAINT change_request_reports_parent_report_id_fkey FOREIGN KEY (parent_report_id) REFERENCES change_request_reports(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY change_request_reports
     ADD CONSTRAINT change_request_reports_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY change_request_repository_labels
+    ADD CONSTRAINT change_request_repository_labels_label_id_fkey FOREIGN KEY (label_id) REFERENCES change_request_label_names(id);
+
+ALTER TABLE ONLY change_request_repository_labels
+    ADD CONSTRAINT change_request_repository_labels_repo_id_fkey FOREIGN KEY (repo_id) REFERENCES repo(id) ON DELETE SET NULL;
 
 ALTER TABLE ONLY change_request_requested_teams
     ADD CONSTRAINT change_request_requested_teams_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
@@ -11755,6 +13222,9 @@ ALTER TABLE ONLY change_request_review_notification_jobs
 
 ALTER TABLE ONLY change_request_review_threads
     ADD CONSTRAINT change_request_review_threads_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY change_request_reviewers
+    ADD CONSTRAINT change_request_reviewers_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY change_request_search_index
     ADD CONSTRAINT change_request_search_index_change_request_id_fkey FOREIGN KEY (change_request_id) REFERENCES change_requests(id) ON DELETE CASCADE;
@@ -11785,6 +13255,9 @@ ALTER TABLE ONLY changeset_events
 
 ALTER TABLE ONLY changeset_followup_commits
     ADD CONSTRAINT changeset_followup_commits_changeset_id_fkey FOREIGN KEY (changeset_id) REFERENCES changesets(id) ON DELETE CASCADE DEFERRABLE;
+
+ALTER TABLE ONLY changeset_hook_event_job_steps
+    ADD CONSTRAINT changeset_hook_event_job_steps_job_id_fkey FOREIGN KEY (job_id) REFERENCES changeset_hook_event_jobs(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY changeset_hook_event_jobs
     ADD CONSTRAINT changeset_hook_event_jobs_changeset_hook_event_id_fkey FOREIGN KEY (changeset_hook_event_id) REFERENCES changeset_hook_events(id) ON DELETE CASCADE DEFERRABLE;
@@ -11956,6 +13429,15 @@ ALTER TABLE ONLY cm_webhooks
 
 ALTER TABLE ONLY codeintel_autoindexing_exceptions
     ADD CONSTRAINT codeintel_autoindexing_exceptions_repository_id_fkey FOREIGN KEY (repository_id) REFERENCES repo(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY codeintel_indexing_agent_run_steps
+    ADD CONSTRAINT codeintel_indexing_agent_run_steps_run_id_fkey FOREIGN KEY (run_id) REFERENCES codeintel_indexing_agent_runs(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY codeintel_indexing_agent_runs
+    ADD CONSTRAINT codeintel_indexing_agent_runs_repository_id_fkey FOREIGN KEY (repository_id) REFERENCES repo(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY codeintel_indexing_agent_runs
+    ADD CONSTRAINT codeintel_indexing_agent_runs_triggered_by_user_id_fkey FOREIGN KEY (triggered_by_user_id) REFERENCES users(id) ON DELETE SET NULL;
 
 ALTER TABLE ONLY codeowners_individual_stats
     ADD CONSTRAINT codeowners_individual_stats_file_path_id_fkey FOREIGN KEY (file_path_id) REFERENCES repo_paths(id);
@@ -12222,6 +13704,9 @@ ALTER TABLE ONLY lsif_dependency_indexing_jobs
     ADD CONSTRAINT lsif_dependency_indexing_jobs_upload_id_fkey1 FOREIGN KEY (upload_id) REFERENCES scip_uploads(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY lsif_index_configuration
+    ADD CONSTRAINT lsif_index_configuration_indexing_agent_run_id_fkey FOREIGN KEY (indexing_agent_run_id) REFERENCES codeintel_indexing_agent_runs(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY lsif_index_configuration
     ADD CONSTRAINT lsif_index_configuration_repository_id_fkey FOREIGN KEY (repository_id) REFERENCES repo(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY lsif_index_execution_logs
@@ -12256,9 +13741,6 @@ ALTER TABLE ONLY names
 
 ALTER TABLE ONLY names
     ADD CONSTRAINT names_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE ON DELETE CASCADE;
-
-ALTER TABLE ONLY namespace_permissions
-    ADD CONSTRAINT namespace_permissions_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE DEFERRABLE;
 
 ALTER TABLE ONLY notebook_stars
     ADD CONSTRAINT notebook_stars_notebook_id_fkey FOREIGN KEY (notebook_id) REFERENCES notebooks(id) ON DELETE CASCADE DEFERRABLE;
@@ -12422,6 +13904,9 @@ ALTER TABLE ONLY repository_fetch_history
 ALTER TABLE ONLY repository_fetch_history
     ADD CONSTRAINT repository_fetch_history_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON UPDATE CASCADE ON DELETE CASCADE DEFERRABLE;
 
+ALTER TABLE ONLY resource_permissions
+    ADD CONSTRAINT resource_permissions_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE DEFERRABLE;
+
 ALTER TABLE ONLY review_repository_sync_jobs
     ADD CONSTRAINT review_repository_sync_jobs_github_app_id_fkey FOREIGN KEY (github_app_id) REFERENCES github_apps(id) ON DELETE CASCADE;
 
@@ -12478,6 +13963,33 @@ ALTER TABLE ONLY settings
 
 ALTER TABLE ONLY settings
     ADD CONSTRAINT settings_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY signal_facets
+    ADD CONSTRAINT signal_facets_signal_id_fkey FOREIGN KEY (signal_id) REFERENCES signals(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY signal_revisions
+    ADD CONSTRAINT signal_revisions_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES signal_providers(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY signal_revisions
+    ADD CONSTRAINT signal_revisions_pushed_by_fkey FOREIGN KEY (pushed_by) REFERENCES users(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY signal_revisions
+    ADD CONSTRAINT signal_revisions_signal_id_fkey FOREIGN KEY (signal_id) REFERENCES signals(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY signal_subjects
+    ADD CONSTRAINT signal_subjects_signal_id_fkey FOREIGN KEY (signal_id) REFERENCES signals(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY signal_terms
+    ADD CONSTRAINT signal_terms_signal_id_fkey FOREIGN KEY (signal_id) REFERENCES signals(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY signals
+    ADD CONSTRAINT signals_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES signal_providers(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY signals
+    ADD CONSTRAINT signals_repo_id_fkey FOREIGN KEY (repo_id) REFERENCES repo(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY signals
+    ADD CONSTRAINT signals_signal_type_fkey FOREIGN KEY (signal_type, tenant_id) REFERENCES signal_types(name, tenant_id);
 
 ALTER TABLE ONLY slack_conversation_mappings
     ADD CONSTRAINT slack_conversation_mappings_slack_configuration_id_fkey FOREIGN KEY (slack_configuration_id) REFERENCES slack_configurations(id) ON DELETE CASCADE;
@@ -12557,6 +14069,15 @@ ALTER TABLE ONLY webhooks
 ALTER TABLE ONLY webhooks
     ADD CONSTRAINT webhooks_updated_by_user_id_fkey FOREIGN KEY (updated_by_user_id) REFERENCES users(id) ON DELETE SET NULL;
 
+ALTER TABLE ONLY zoekt_generations
+    ADD CONSTRAINT zoekt_generations_repo_id_fkey FOREIGN KEY (repo_id) REFERENCES repo(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY zoekt_index_history
+    ADD CONSTRAINT zoekt_index_history_repo_id_fkey FOREIGN KEY (repo_id) REFERENCES repo(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY zoekt_index_jobs
+    ADD CONSTRAINT zoekt_index_jobs_repo_id_fkey FOREIGN KEY (repo_id) REFERENCES repo(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY zoekt_repos
     ADD CONSTRAINT zoekt_repos_repo_id_fkey FOREIGN KEY (repo_id) REFERENCES repo(id) ON DELETE CASCADE;
 
@@ -12582,6 +14103,8 @@ ALTER TABLE agent_handoffs ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE aggregated_user_statistics ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE aggregated_user_statistics_refresh_states ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE assigned_owners ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE assigned_teams ENABLE ROW LEVEL SECURITY;
@@ -12592,7 +14115,11 @@ ALTER TABLE batch_change_agent_access_grants ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE batch_change_agent_action_receipts ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE batch_change_agent_cleanup_jobs ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE batch_change_agent_deepsearch_conversation_mappings ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE batch_change_agent_grant_expiry_reminders ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE batch_change_agent_inbox_cursors ENABLE ROW LEVEL SECURITY;
 
@@ -12602,7 +14129,11 @@ ALTER TABLE batch_change_agent_jobs ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE batch_change_agent_metered_changesets ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE batch_change_agent_pending_inputs ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE batch_change_agent_publication_grants ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE batch_change_agent_queued_messages ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE batch_change_agent_refusals ENABLE ROW LEVEL SECURITY;
 
@@ -12624,6 +14155,8 @@ ALTER TABLE batch_changes ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE batch_changes_coding_agent_entitlement_usage ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE batch_changes_execd_step_cache_entries ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE batch_changes_published_changesets_entitlement_usage ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE batch_changes_site_credentials ENABLE ROW LEVEL SECURITY;
@@ -12637,6 +14170,8 @@ ALTER TABLE batch_spec_library_variables ENABLE ROW LEVEL SECURITY;
 ALTER TABLE batch_spec_resolution_jobs ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE batch_spec_workspace_execution_events ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE batch_spec_workspace_execution_job_steps ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE batch_spec_workspace_execution_jobs ENABLE ROW LEVEL SECURITY;
 
@@ -12652,21 +14187,39 @@ ALTER TABLE cached_available_indexers ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE change_request_analysis_jobs ENABLE ROW LEVEL SECURITY;
 
-ALTER TABLE change_request_chat_messages ENABLE ROW LEVEL SECURITY;
-
 ALTER TABLE change_request_ci ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE change_request_comment_push_jobs ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE change_request_comment_reactions ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE change_request_comment_threads ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE change_request_comments ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE change_request_deepsearch_conversations ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE change_request_discussion_reads ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE change_request_file_groupings ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE change_request_label_names ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE change_request_labels ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE change_request_mention_notification_jobs ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE change_request_reports ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE change_request_repository_labels ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE change_request_requested_teams ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE change_request_review_notification_jobs ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE change_request_review_threads ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE change_request_reviewers ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE change_request_search_index ENABLE ROW LEVEL SECURITY;
 
@@ -12685,6 +14238,8 @@ ALTER TABLE change_requests ENABLE ROW LEVEL SECURITY;
 ALTER TABLE changeset_events ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE changeset_followup_commits ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE changeset_hook_event_job_steps ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE changeset_hook_event_jobs ENABLE ROW LEVEL SECURITY;
 
@@ -12741,6 +14296,10 @@ ALTER TABLE codeintel_destination_backfill_rounds ENABLE ROW LEVEL SECURITY;
 ALTER TABLE codeintel_destination_write_history ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE codeintel_destination_write_jobs ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE codeintel_indexing_agent_run_steps ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE codeintel_indexing_agent_runs ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE codeintel_inference_scripts ENABLE ROW LEVEL SECURITY;
 
@@ -12914,6 +14473,10 @@ ALTER TABLE insights_query_runner_jobs_dependencies ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE insights_settings_migration_jobs ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE license_max_user_counts ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE license_online_check_states ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE lsif_configuration_policies ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE lsif_configuration_policies_repository_pattern_lookup ENABLE ROW LEVEL SECURITY;
@@ -12946,11 +14509,11 @@ ALTER TABLE mcp_code_finder_entitlement_usage ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE metering_events_export_queue ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE monthly_active_user_denials ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE monthly_active_users ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE names ENABLE ROW LEVEL SECURITY;
-
-ALTER TABLE namespace_permissions ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE notebook_stars ENABLE ROW LEVEL SECURITY;
 
@@ -13032,6 +14595,8 @@ ALTER TABLE repository_blocks ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE repository_fetch_history ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE resource_permissions ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE review_description_link_rules ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE review_repository_sync_jobs ENABLE ROW LEVEL SECURITY;
@@ -13041,6 +14606,8 @@ ALTER TABLE review_semgrep_connections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE role_permissions ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE roles ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE sams_session_mappings ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE saved_searches ENABLE ROW LEVEL SECURITY;
 
@@ -13069,6 +14636,22 @@ ALTER TABLE search_contexts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE settings ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE settings_migrations ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE signal_facets ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE signal_index_state ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE signal_providers ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE signal_revisions ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE signal_subjects ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE signal_terms ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE signal_types ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE signals ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE slack_configurations ENABLE ROW LEVEL SECURITY;
 
@@ -13116,6 +14699,8 @@ CREATE POLICY tenant_isolation_policy ON agent_handoffs USING ((tenant_id = ( SE
 
 CREATE POLICY tenant_isolation_policy ON aggregated_user_statistics USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
+CREATE POLICY tenant_isolation_policy ON aggregated_user_statistics_refresh_states USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
 CREATE POLICY tenant_isolation_policy ON assigned_owners USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON assigned_teams USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
@@ -13126,7 +14711,11 @@ CREATE POLICY tenant_isolation_policy ON batch_change_agent_access_grants USING 
 
 CREATE POLICY tenant_isolation_policy ON batch_change_agent_action_receipts USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
+CREATE POLICY tenant_isolation_policy ON batch_change_agent_cleanup_jobs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
+
 CREATE POLICY tenant_isolation_policy ON batch_change_agent_deepsearch_conversation_mappings USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON batch_change_agent_grant_expiry_reminders USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON batch_change_agent_inbox_cursors USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
@@ -13136,7 +14725,11 @@ CREATE POLICY tenant_isolation_policy ON batch_change_agent_jobs USING ((( SELEC
 
 CREATE POLICY tenant_isolation_policy ON batch_change_agent_metered_changesets USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
+CREATE POLICY tenant_isolation_policy ON batch_change_agent_pending_inputs USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
 CREATE POLICY tenant_isolation_policy ON batch_change_agent_publication_grants USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON batch_change_agent_queued_messages USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON batch_change_agent_refusals USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
@@ -13158,6 +14751,8 @@ CREATE POLICY tenant_isolation_policy ON batch_changes USING ((tenant_id = ( SEL
 
 CREATE POLICY tenant_isolation_policy ON batch_changes_coding_agent_entitlement_usage USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
+CREATE POLICY tenant_isolation_policy ON batch_changes_execd_step_cache_entries USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
 CREATE POLICY tenant_isolation_policy ON batch_changes_published_changesets_entitlement_usage USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON batch_changes_site_credentials USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
@@ -13171,6 +14766,8 @@ CREATE POLICY tenant_isolation_policy ON batch_spec_library_variables USING ((te
 CREATE POLICY tenant_isolation_policy ON batch_spec_resolution_jobs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
 
 CREATE POLICY tenant_isolation_policy ON batch_spec_workspace_execution_events USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON batch_spec_workspace_execution_job_steps USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON batch_spec_workspace_execution_jobs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
 
@@ -13186,21 +14783,39 @@ CREATE POLICY tenant_isolation_policy ON cached_available_indexers USING ((tenan
 
 CREATE POLICY tenant_isolation_policy ON change_request_analysis_jobs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
 
-CREATE POLICY tenant_isolation_policy ON change_request_chat_messages USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
-
 CREATE POLICY tenant_isolation_policy ON change_request_ci USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON change_request_comment_push_jobs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
+
+CREATE POLICY tenant_isolation_policy ON change_request_comment_reactions USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON change_request_comment_threads USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON change_request_comments USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON change_request_deepsearch_conversations USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
+CREATE POLICY tenant_isolation_policy ON change_request_discussion_reads USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
 CREATE POLICY tenant_isolation_policy ON change_request_file_groupings USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
+CREATE POLICY tenant_isolation_policy ON change_request_label_names USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON change_request_labels USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON change_request_mention_notification_jobs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
+
 CREATE POLICY tenant_isolation_policy ON change_request_reports USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
+
+CREATE POLICY tenant_isolation_policy ON change_request_repository_labels USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON change_request_requested_teams USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON change_request_review_notification_jobs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
 
 CREATE POLICY tenant_isolation_policy ON change_request_review_threads USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON change_request_reviewers USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON change_request_search_index USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
@@ -13219,6 +14834,8 @@ CREATE POLICY tenant_isolation_policy ON change_requests USING ((tenant_id = ( S
 CREATE POLICY tenant_isolation_policy ON changeset_events USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON changeset_followup_commits USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON changeset_hook_event_job_steps USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON changeset_hook_event_jobs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
 
@@ -13275,6 +14892,10 @@ CREATE POLICY tenant_isolation_policy ON codeintel_destination_backfill_rounds U
 CREATE POLICY tenant_isolation_policy ON codeintel_destination_write_history USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON codeintel_destination_write_jobs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
+
+CREATE POLICY tenant_isolation_policy ON codeintel_indexing_agent_run_steps USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON codeintel_indexing_agent_runs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
 
 CREATE POLICY tenant_isolation_policy ON codeintel_inference_scripts USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
@@ -13448,6 +15069,10 @@ CREATE POLICY tenant_isolation_policy ON insights_query_runner_jobs_dependencies
 
 CREATE POLICY tenant_isolation_policy ON insights_settings_migration_jobs USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
+CREATE POLICY tenant_isolation_policy ON license_max_user_counts USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON license_online_check_states USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
 CREATE POLICY tenant_isolation_policy ON lsif_configuration_policies USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON lsif_configuration_policies_repository_pattern_lookup USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
@@ -13480,11 +15105,11 @@ CREATE POLICY tenant_isolation_policy ON mcp_code_finder_entitlement_usage USING
 
 CREATE POLICY tenant_isolation_policy ON metering_events_export_queue USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
+CREATE POLICY tenant_isolation_policy ON monthly_active_user_denials USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
 CREATE POLICY tenant_isolation_policy ON monthly_active_users USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON names USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
-
-CREATE POLICY tenant_isolation_policy ON namespace_permissions USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON notebook_stars USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
@@ -13566,6 +15191,8 @@ CREATE POLICY tenant_isolation_policy ON repository_blocks USING ((tenant_id = (
 
 CREATE POLICY tenant_isolation_policy ON repository_fetch_history USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
+CREATE POLICY tenant_isolation_policy ON resource_permissions USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
 CREATE POLICY tenant_isolation_policy ON review_description_link_rules USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON review_repository_sync_jobs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
@@ -13575,6 +15202,8 @@ CREATE POLICY tenant_isolation_policy ON review_semgrep_connections USING ((tena
 CREATE POLICY tenant_isolation_policy ON role_permissions USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON roles USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON sams_session_mappings USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON saved_searches USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
@@ -13603,6 +15232,22 @@ CREATE POLICY tenant_isolation_policy ON search_contexts USING ((tenant_id = ( S
 CREATE POLICY tenant_isolation_policy ON settings USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON settings_migrations USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON signal_facets USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON signal_index_state USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON signal_providers USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON signal_revisions USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON signal_subjects USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON signal_terms USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON signal_types USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON signals USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
 CREATE POLICY tenant_isolation_policy ON slack_configurations USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
@@ -13654,6 +15299,16 @@ CREATE POLICY tenant_isolation_policy ON webhook_logs USING ((tenant_id = ( SELE
 
 CREATE POLICY tenant_isolation_policy ON webhooks USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
 
+CREATE POLICY tenant_isolation_policy ON zoekt_activation_counters USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON zoekt_generations USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON zoekt_index_history USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
+CREATE POLICY tenant_isolation_policy ON zoekt_index_jobs USING ((( SELECT (current_setting('app.current_tenant'::text) = 'workertenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'workertenant'::text))::integer AS current_tenant))));
+
+CREATE POLICY tenant_isolation_policy ON zoekt_replica_sessions USING ((tenant_id = ( SELECT (current_setting('app.current_tenant'::text))::integer AS current_tenant)));
+
 CREATE POLICY tenant_isolation_policy ON zoekt_repos USING ((( SELECT (current_setting('app.current_tenant'::text) = 'zoekttenant'::text)) OR (tenant_id = ( SELECT (NULLIF(current_setting('app.current_tenant'::text), 'zoekttenant'::text))::integer AS current_tenant))));
 
 ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
@@ -13681,6 +15336,16 @@ ALTER TABLE vulnerability_matches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE webhook_logs ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE webhooks ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE zoekt_activation_counters ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE zoekt_generations ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE zoekt_index_history ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE zoekt_index_jobs ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE zoekt_replica_sessions ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE zoekt_repos ENABLE ROW LEVEL SECURITY;
 

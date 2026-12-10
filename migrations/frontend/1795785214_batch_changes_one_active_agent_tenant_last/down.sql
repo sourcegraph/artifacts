@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS batch_changes_one_active_agent_tenant_last;

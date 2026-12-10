@@ -1,0 +1,3 @@
+name: add_monthly_active_users_month_id_index
+parents: [1796207200, 1796292723]
+createIndexConcurrently: true

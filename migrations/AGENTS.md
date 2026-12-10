@@ -1,8 +1,8 @@
-# Database Migrations
+# Database migrations
 
 This guide covers all requirements and best practices for creating database migrations in the Sourcegraph monolith.
 
-## Creating Migrations
+## Creating migrations
 
 ### Command
 
@@ -16,13 +16,13 @@ After adding a migration and filling in the up and down migration code, **always
 sg generate
 ```
 
-### Database Names
+### Database names
 
 - `frontend` - Main database (use this unless there's a specific reason not to)
 - `codeintel` - Processed SCIP data only
 - `codeinsights` - Code Insights time series data only
 
-### Migration Structure
+### Migration structure
 
 Each migration creates three files in a timestamped directory:
 
@@ -30,7 +30,7 @@ Each migration creates three files in a timestamped directory:
 - `down.sql` - Rollback migration
 - `metadata.yaml` - Migration metadata
 
-### metadata.yaml Fields
+### metadata.yaml fields
 
 The `metadata.yaml` file controls migration behavior with these fields:
 
@@ -55,7 +55,7 @@ parents: [1234567890, 1234567891] # Required: Parent migration IDs
   - RLS policy changes
   - Constraint additions that need exclusive locks
 
-## Critical Requirements
+## Critical requirements
 
 ### 1. Idempotency (REQUIRED)
 
@@ -71,11 +71,11 @@ Always use:
 - `DROP INDEX IF EXISTS ...`
 - `DROP POLICY IF EXISTS ... ON ...`
 
-### 2. Tenant Isolation (REQUIRED)
+### 2. Tenant isolation (REQUIRED)
 
 🚨 **SECURITY**: All tables and views must be tenant-isolated unless explicitly exempted.
 
-#### Tables Must Have tenant_id
+#### Tables must have tenant_id
 
 Every table **must** include a `tenant_id` column with:
 
@@ -94,7 +94,7 @@ CREATE TABLE IF NOT EXISTS my_table (
 );
 ```
 
-#### Tables Must Have Row Level Security (RLS)
+#### Tables must have row level security (RLS)
 
 Every table **must** enable RLS with a tenant isolation policy. **The policy MUST be named exactly `tenant_isolation_policy`** - validation will fail with any other name:
 
@@ -105,7 +105,7 @@ CREATE POLICY tenant_isolation_policy ON my_table AS PERMISSIVE FOR ALL TO PUBLI
     USING (tenant_id = (SELECT current_setting('app.current_tenant')::integer));
 ```
 
-#### Views Must Use security_invoker
+#### Views must use security_invoker
 
 Views **must** be created with `WITH (security_invoker = true)`:
 
@@ -133,7 +133,7 @@ Only tables critical to system operation can be exempted. See `tablesWithoutTena
 - `critical_and_site_config` (global instance config)
 - `pg_stat_statements` and `pg_stat_statements_info` (system views)
 
-### 3. Uniqueness Constraints Must Include tenant_id
+### 3. Uniqueness constraints must include tenant_id
 
 🚨 **SECURITY**: Unique constraints **must include tenant_id** to prevent cross-tenant data leakage.
 
@@ -157,7 +157,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS my_table_unique_active
     WHERE revoked_at IS NULL;
 ```
 
-### 4. Primary Keys (REQUIRED)
+### 4. Primary keys (REQUIRED)
 
 Every table **must** have a primary key, and the primary key must either be a SERIAL, BIGSERIAL, UUID, or be a composite key that includes tenant_id (try to avoid composite keys):
 
@@ -168,7 +168,7 @@ CREATE TABLE IF NOT EXISTS my_table (
 );
 ```
 
-### 5. Backwards Compatibility (REQUIRED)
+### 5. Backwards compatibility (REQUIRED)
 
 **DB-first migrations**: Old code must be able to run against new database versions.
 
@@ -193,7 +193,7 @@ Migrations **automatically run in transactions**. No need to wrap in `BEGIN`/`CO
 
 Use application-level validation (e.g., Go constants with a defined set of valid values) rather than database-enforced enums.
 
-## Additional Resources
+## Additional resources
 
 - [Writing database migrations](https://sourcegraph.sourcegraph.com/github.com/sourcegraph/sourcegraph/-/blob/doc/dev/background-information/sql/migrations.md) - Developer documentation
 - `internal/database/AGENTS.md` - Database conventions and general guidance

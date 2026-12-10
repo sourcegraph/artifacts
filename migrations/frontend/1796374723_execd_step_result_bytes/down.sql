@@ -1,0 +1,1 @@
+ALTER TABLE batch_spec_workspace_execution_job_steps DROP COLUMN IF EXISTS result_bytes;

@@ -1,0 +1,3 @@
+name: change_request_reports_user_index
+parents: [1792263840, 1792415391, 1791214149, 1794217606, 1794298229]
+createIndexConcurrently: true

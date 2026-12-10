@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS change_requests_repository_author_idx;

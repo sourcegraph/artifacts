@@ -1,0 +1,2 @@
+-- The backfilled rows are dropped with the comment tables by the down
+-- migration that created them.

@@ -1,5 +1,10 @@
 extend type Query {
     """
+    The viewer's standing approval for draft publication, or null.
+    """
+    batchChangeAgentPublicationGrant: BatchChangeAgentPublicationGrant
+
+    """
     A batch change agent addressed by its public read token.
     """
     batchChangeAgentByReadToken(readToken: String!): BatchChangeAgent
@@ -148,6 +153,12 @@ extend type User {
 
 extend type Mutation {
     """
+    Revoke the viewer's standing draft publication approval. Repeated revocation
+    succeeds without changing existing approvals for individual agents.
+    """
+    revokeBatchChangeAgentPublicationGrant(id: ID!): EmptyResponse!
+
+    """
     Creates a new batch change agent and submits the initial user message
     to its first thread.
     """
@@ -161,10 +172,22 @@ extend type Mutation {
 
     """
     Submits a new message to one thread of a batch change agent.
+    Steering accepts text only. Accepted input is emitted as user_steer after
+    promotion commits; snapshot turns and the event can contain the same id.
+    extensions.code is BatchChangeAgentSteerRunInactive when no run is active,
+    or BatchChangeAgentSteerNotRunActor (the error names the actor).
     """
     submitBatchChangeAgentThreadMessage(
         input: SubmitBatchChangeAgentThreadMessageInput!
     ): BatchChangeAgentThreadMessageReference!
+
+    """
+    Discards the author's pending or returned instruction.
+    Pending and returned steers become withdrawn. Only the author can discard.
+    extensions.code = BatchChangeAgentSteerAlreadySettled means it can no longer
+    be changed; refetch viewerSteers and history to render its current state.
+    """
+    discardBatchChangeAgentSteer(id: ID!): BatchChangeAgentSteer!
 
     """
     Submits the user's response to an ask_user tool call and resumes the same
@@ -206,6 +229,45 @@ extend type Mutation {
     ): BatchChangeAgentThreadMessageReference!
 
     """
+    Sends a message to a thread. When the thread is free and nothing is
+    queued, the message starts a turn at once. Otherwise it is queued and
+    starts, as its author, after the turns ahead of it. The owner and
+    collaborators may queue.
+    """
+    queueBatchChangeAgentThreadMessage(
+        input: SubmitBatchChangeAgentThreadMessageInput!
+    ): BatchChangeAgentQueueMessageResult!
+
+    """
+    Replaces the text and attachments of the viewer's queued message.
+    """
+    updateBatchChangeAgentQueuedMessage(
+        input: UpdateBatchChangeAgentQueuedMessageInput!
+    ): BatchChangeAgentQueuedMessage!
+
+    """
+    Removes a queued message. Its author or the agent owner may remove it.
+    Returns the message's thread.
+    """
+    cancelBatchChangeAgentQueuedMessage(input: CancelBatchChangeAgentQueuedMessageInput!): BatchChangeAgentThread!
+
+    """
+    Starts a queued message ahead of the rest of the queue, stopping the
+    running turn or superseding a pending question. Its author or the agent
+    owner may send it now; the turn runs as its author.
+    """
+    sendBatchChangeAgentQueuedMessageNow(
+        input: SendBatchChangeAgentQueuedMessageNowInput!
+    ): BatchChangeAgentThreadMessageReference!
+
+    """
+    Permanently stops a batch change agent as its owner or a site administrator.
+    Cancels active work and closes the batch change. Published changesets stay
+    open unless closeChangesets is true. Repeating Stop retries cleanup.
+    """
+    stopBatchChangeAgent(id: ID!, closeChangesets: Boolean = false): EmptyResponse!
+
+    """
     Permanently deletes one batch change agent owned by the viewer, including
     all of its threads, messages, and turns. Any batch change linked to the
     agent is preserved; only the link from the batch change back to the agent
@@ -227,36 +289,47 @@ extend type Mutation {
     updateBatchChangeAgentTitle(input: UpdateBatchChangeAgentTitleInput!): BatchChangeAgent!
 
     """
-    Regenerates the public read token of one batch change agent owned by the
-    viewer, invalidating any previously shared link. Returns the updated agent
-    carrying the new readToken.
+    Regenerates the public read token of one batch change agent, invalidating
+    any previously shared link. Only the owner and administrators may rotate.
+    Returns the updated agent carrying the new readToken.
     """
     rotateBatchChangeAgentReadToken(input: RotateBatchChangeAgentReadTokenInput!): BatchChangeAgent!
 
     """
-    Sets who can find an agent owned by the viewer. GLOBAL is only accepted
-    while the site sharing setting is "global". Returns the updated agent.
+    Sets who can find an agent. Only the owner and administrators may change it.
+    GLOBAL is only accepted while the site sharing setting is "global". Returns
+    the updated agent.
     """
     updateBatchChangeAgentVisibility(input: UpdateBatchChangeAgentVisibilityInput!): BatchChangeAgent!
 
     """
-    Hands an agent and its batch change over to another user. The owner or an
-    administrator may call this; the agent must have no work in flight.
+    Hands up to 100 agents and their batch changes over to one user. The owner
+    or an administrator may hand an agent over; it must have no work in flight.
+    Each agent is handed over on its own: an agent that cannot be handed over
+    is listed in failed and does not stop the others.
     """
-    transferBatchChangeAgentOwnership(input: TransferBatchChangeAgentOwnershipInput!): BatchChangeAgent!
+    transferBatchChangeAgentsOwnership(
+        input: TransferBatchChangeAgentsOwnershipInput!
+    ): TransferBatchChangeAgentsOwnershipPayload!
 
     """
-    Invites a user to collaborate on an agent until the grant expires. The
-    owner or an administrator may call this; the invitee needs Batch Changes
-    write permission. Requires the abc-collaboration feature flag.
+    Invites a user to collaborate on an agent until the grant expires or is
+    revoked. The owner or an administrator may call this; the invitee needs Batch Changes
+    write permission.
     """
     inviteBatchChangeAgentCollaborator(input: InviteBatchChangeAgentCollaboratorInput!): BatchChangeAgentCollaborator!
 
     """
     Revokes a collaborator grant. The owner or an administrator may call
-    this even when the abc-collaboration feature flag is disabled.
+    this.
     """
     revokeBatchChangeAgentCollaborator(input: RevokeBatchChangeAgentCollaboratorInput!): EmptyResponse
+
+    """
+    Sets a new expiry on an active collaborator grant, counted from now, or
+    removes its expiry. The owner or an administrator may call this.
+    """
+    extendBatchChangeAgentCollaborator(input: ExtendBatchChangeAgentCollaboratorInput!): BatchChangeAgentCollaborator!
 
     """
     Queues workspaces in an agent's current materialized batch spec: the
@@ -457,6 +530,10 @@ type BatchChangeAgentWorkspaceRejectionGroup {
 Reasons a selected workspace may not be queued.
 """
 enum BatchChangeAgentWorkspaceActionRejectionCode {
+    """
+    The workspace is outside the current publication grant.
+    """
+    OUTSIDE_GRANT
     WORKSPACE_NOT_FOUND
     CACHED_RESULT
     SKIPPED
@@ -527,26 +604,98 @@ input UpdateBatchChangeAgentVisibilityInput {
 }
 
 """
-Input for transferBatchChangeAgentOwnership.
+Input for transferBatchChangeAgentsOwnership.
 """
-input TransferBatchChangeAgentOwnershipInput {
+input TransferBatchChangeAgentsOwnershipInput {
+    """
+    The IDs of the agents.
+    """
+    ids: [ID!]!
+    """
+    The ID of the user who becomes the new owner.
+    """
+    newOwner: ID!
+    """
+    New names for the agents' batch changes, set in the same transaction, for
+    example when the new owner already has a batch change with that name. Each
+    agent must be in ids.
+    """
+    newBatchChangeNames: [BatchChangeAgentNewBatchChangeNameInput!]
+}
+
+"""
+A new name for an agent's batch change in a handover.
+"""
+input BatchChangeAgentNewBatchChangeNameInput {
     """
     The ID of the agent.
     """
     id: ID!
     """
-    The ID of the user who becomes the new owner.
+    The new name of the agent's batch change.
     """
-    newOwner: ID!
+    name: String!
 }
 
 """
-How long a collaborator grant lasts. Grants always expire.
+The result of transferBatchChangeAgentsOwnership. Every requested agent is in
+transferred or failed.
+"""
+type TransferBatchChangeAgentsOwnershipPayload {
+    """
+    The agents that were handed over.
+    """
+    transferred: [BatchChangeAgent!]!
+    """
+    The agents that were not handed over.
+    """
+    failed: [BatchChangeAgentTransferFailure!]!
+}
+
+"""
+An agent that was not handed over.
+"""
+type BatchChangeAgentTransferFailure {
+    """
+    The requested agent ID.
+    """
+    agentID: ID!
+    """
+    Why the agent was not handed over.
+    """
+    message: String!
+    """
+    Set when the new owner already has a batch change with the same name.
+    """
+    batchChangeNameConflict: BatchChangeNameConflict
+}
+
+"""
+A batch change name that the new owner already uses.
+"""
+type BatchChangeNameConflict {
+    """
+    The name of the batch change.
+    """
+    name: String!
+    """
+    A suggested new name, not checked against the new owner's names. Null when
+    no suggestion is available.
+    """
+    suggestedName: String
+}
+
+"""
+How long a collaborator grant lasts.
 """
 enum BatchChangeAgentCollaboratorExpiry {
     ONE_HOUR
     TWENTY_FOUR_HOURS
     SEVEN_DAYS
+    """
+    The grant does not expire. It lasts until it is revoked.
+    """
+    NEVER
 }
 
 """
@@ -582,6 +731,24 @@ input RevokeBatchChangeAgentCollaboratorInput {
 }
 
 """
+Input for extendBatchChangeAgentCollaborator.
+"""
+input ExtendBatchChangeAgentCollaboratorInput {
+    """
+    The ID of the agent.
+    """
+    id: ID!
+    """
+    The ID of the collaborator grant to extend.
+    """
+    grantID: ID!
+    """
+    When the grant expires, counted from now.
+    """
+    expiresIn: BatchChangeAgentCollaboratorExpiry!
+}
+
+"""
 A user invited to collaborate on an agent.
 """
 type BatchChangeAgentCollaborator {
@@ -596,14 +763,9 @@ type BatchChangeAgentCollaborator {
     user: User
 
     """
-    The user who invited the collaborator, or null if the user was deleted.
+    When the grant expires, or null if it does not expire.
     """
-    grantedBy: User
-
-    """
-    When the grant expires.
-    """
-    expiresAt: DateTime!
+    expiresAt: DateTime
 }
 
 """
@@ -617,7 +779,7 @@ type BatchChangeAgentViewerCapabilities {
 
     """
     Drive the agent: send messages, answer questions, approve tools. Only the
-    owner, unless the abc-collaboration feature flag is enabled.
+    owner and collaborators.
     """
     collaborate: Boolean!
 
@@ -625,6 +787,27 @@ type BatchChangeAgentViewerCapabilities {
     Hand the agent over to another user.
     """
     handOver: Boolean!
+
+    """
+    Invite collaborators, extend their access, and remove it. True for the
+    owner and holders of the BATCH_CHANGE_AGENT_ADMINISTRATION#MANAGE
+    permission, who may also read the agent. Everyone who may read the agent
+    may list its collaborators.
+    """
+    manageCollaborators: Boolean!
+
+    """
+    When the viewer's collaborator grant ends, so the viewer can no longer
+    collaborate. Null when the grant does not expire or the viewer is not a
+    collaborator.
+    """
+    collaborateUntil: DateTime
+
+    """
+    True when the viewer's collaborator grant expired or was revoked and the
+    viewer can no longer collaborate.
+    """
+    collaborationEnded: Boolean!
 }
 
 """
@@ -955,6 +1138,10 @@ input SubmitBatchChangeAgentThreadMessageInput {
     The user message to submit.
     """
     message: BatchChangeAgentMessageInput!
+    """
+    Targets an existing run; omitted to submit a new message.
+    """
+    steer: BatchChangeAgentSteerInput
 }
 
 """
@@ -1042,12 +1229,12 @@ How far a publication approval applies.
 """
 enum BatchChangeAgentPublicationApprovalScope {
     """
-    Approve this agent's reviewed publication.
+    Allow this agent to publish in the reviewed repositories up to the selected mode.
     """
     THIS_AGENT
     """
     Also allow draft publication in these repositories for all current and future
-    attended agents owned by this user.
+    attended agents created and continuously owned by this user.
     """
     ALL_ATTENDED_AGENTS
 }
@@ -1080,8 +1267,9 @@ input SubmitBatchChangeAgentToolApprovalInput {
     """
     How far an ALLOW decision extends. Non-ONCE values are only valid when
     decision is ALLOW and the approval's findings name at least one secret.
+    Omitted or null values apply to this decision only (ONCE).
     """
-    grantScope: BatchChangeAgentToolApprovalGrantScope = ONCE
+    grantScope: BatchChangeAgentToolApprovalGrantScope
 
     """
     Publication choices for an ALLOW publication decision. Omit for secret
@@ -1114,6 +1302,41 @@ input CancelBatchChangeAgentThreadMessageInput {
     The ID of the message to cancel.
     """
     messageID: ID!
+}
+
+"""
+Input for updateBatchChangeAgentQueuedMessage.
+"""
+input UpdateBatchChangeAgentQueuedMessageInput {
+    """
+    The ID of the queued message.
+    """
+    id: ID!
+
+    """
+    The new text and attachments.
+    """
+    message: BatchChangeAgentMessageInput!
+}
+
+"""
+Input for cancelBatchChangeAgentQueuedMessage.
+"""
+input CancelBatchChangeAgentQueuedMessageInput {
+    """
+    The ID of the queued message.
+    """
+    id: ID!
+}
+
+"""
+Input for sendBatchChangeAgentQueuedMessageNow.
+"""
+input SendBatchChangeAgentQueuedMessageNowInput {
+    """
+    The ID of the queued message.
+    """
+    id: ID!
 }
 
 """
@@ -1204,6 +1427,26 @@ type HiddenBatchChangeAgent implements Node & BatchChangeAgent {
     viewerIsOwner: Boolean!
 }
 
+"The role of the user who stopped the agent."
+enum BatchChangeAgentStoppedBy {
+    OWNER
+    ADMIN
+}
+
+"Durable stop metadata and the current cleanup state."
+type BatchChangeAgentStopped {
+    "The role of the first user who stopped the agent."
+    by: BatchChangeAgentStoppedBy!
+    "When Stop was first requested."
+    at: DateTime!
+    "Whether previously admitted work or requested changeset closure remains."
+    workRemaining: Boolean!
+    "Whether Stop includes closing this agent's published changesets."
+    closeChangesets: Boolean!
+    "Whether visible changesets are still open or draft on the code host."
+    hasOpenChangesets: Boolean!
+}
+
 """
 A batch change agent the current viewer can read, exposing its full details.
 Returned to the owner and to any viewer holding a valid read-token link.
@@ -1252,6 +1495,9 @@ type VisibleBatchChangeAgent implements Node & BatchChangeAgent {
     The activity status of the agent.
     """
     status: BatchChangeAgentStatus!
+
+    "The durable stop state, or null if this agent has not been stopped."
+    stopped: BatchChangeAgentStopped
 
     """
     The decision the agent is currently paused on, if any.
@@ -1344,6 +1590,27 @@ type VisibleBatchChangeAgent implements Node & BatchChangeAgent {
         Returns the first n users from the list.
         """
         first: Int
+        """
+        User IDs to leave out, such as the owners of other agents handed over
+        at the same time.
+        """
+        excludeUserIDs: [ID!]
+    ): UserConnection!
+
+    """
+    Users the owner can invite as collaborators: every user but the owner and
+    the current collaborators. Only the owner and holders of the
+    BATCH_CHANGE_AGENT_ADMINISTRATION#MANAGE permission may list them.
+    """
+    collaboratorCandidates(
+        """
+        Returns users whose usernames or display names match the query.
+        """
+        query: String
+        """
+        Returns the first n users from the list.
+        """
+        first: Int
     ): UserConnection!
 
     """
@@ -1353,8 +1620,8 @@ type VisibleBatchChangeAgent implements Node & BatchChangeAgent {
 
     """
     The users invited to collaborate on this agent whose grants are active.
-    Only the owner and administrators may list them, including when the
-    abc-collaboration feature flag is disabled.
+    The owner and holders of the BATCH_CHANGE_AGENT_ADMINISTRATION#MANAGE
+    permission may list them, and so may users with an active grant.
     """
     collaborators: [BatchChangeAgentCollaborator!]!
 }
@@ -1429,6 +1696,11 @@ type BatchChangeAgentThread implements Node {
     state: BatchChangeAgentThreadState!
 
     """
+    The messages waiting for this thread, oldest first.
+    """
+    queuedMessages: [BatchChangeAgentQueuedMessage!]!
+
+    """
     The append-only chronological transcript for this thread. Entries retain
     provider part ordering and include user input, model output, tools,
     compactions, and terminal errors.
@@ -1455,11 +1727,19 @@ type BatchChangeAgentThread implements Node {
         """
         before: String
         """
-        Only return entries of these kinds. When omitted, entries of all kinds
-        are returned.
+        Only return entries of these kinds. When omitted, all kinds are returned;
+        steering entries only with includeSteers.
         """
         kinds: [BatchChangeAgentThreadEntryKind!]
+        """
+        Include user instructions added while a run was working.
+        """
+        includeSteers: Boolean = false
     ): BatchChangeAgentThreadEntryConnection!
+    """
+    The caller's own pending and returned instructions, in submission order.
+    """
+    viewerSteers: [BatchChangeAgentSteer!]!
 }
 
 """
@@ -1471,6 +1751,10 @@ enum BatchChangeAgentThreadEntryKind {
     A BatchChangeAgentUserMessageThreadEntry.
     """
     USER_MESSAGE
+    """
+    A BatchChangeAgentUserSteerThreadEntry.
+    """
+    USER_STEER
     """
     A BatchChangeAgentThinkingThreadEntry.
     """
@@ -1568,6 +1852,63 @@ interface BatchChangeAgentThreadEntry {
 }
 
 """
+The result of queueBatchChangeAgentThreadMessage. Exactly one field is set.
+"""
+type BatchChangeAgentQueueMessageResult {
+    """
+    The turn the message started, when the thread was free.
+    """
+    message: BatchChangeAgentThreadMessageReference
+    """
+    The queued message, when the thread was busy.
+    """
+    queuedMessage: BatchChangeAgentQueuedMessage
+}
+
+"""
+A user message waiting for a busy batch change agent thread.
+"""
+type BatchChangeAgentQueuedMessage {
+    """
+    The queued message's GraphQL ID.
+    """
+    id: ID!
+    """
+    The user who queued the message; null for deleted users.
+    """
+    author: User
+    """
+    The message text.
+    """
+    text: String!
+    """
+    The attachments of the message.
+    """
+    attachments: [BatchChangeAgentAttachment!]!
+    """
+    The message's place in the queue; 1 starts next.
+    """
+    position: Int!
+    """
+    The timestamp when the message was queued.
+    """
+    createdAt: DateTime!
+    """
+    The timestamp when the message was last edited.
+    """
+    updatedAt: DateTime!
+    """
+    Whether the viewer may edit the message: only its author.
+    """
+    viewerCanEdit: Boolean!
+    """
+    Whether the viewer may remove or send the message now: its author or the
+    agent owner.
+    """
+    viewerCanCancel: Boolean!
+}
+
+"""
 A message identity shared with the thread's event stream.
 """
 type BatchChangeAgentThreadMessageReference {
@@ -1579,6 +1920,11 @@ type BatchChangeAgentThreadMessageReference {
     The message's identifier in the thread event stream.
     """
     streamID: Int!
+    """
+    The durable receipt when this submission steered an existing run.
+    A resend with the same clientID returns the original receipt in its current state.
+    """
+    steer: BatchChangeAgentSteer
 }
 
 """
@@ -1614,6 +1960,13 @@ type BatchChangeAgentUserMessageThreadEntry implements BatchChangeAgentThreadEnt
     """
     author: User
     """
+    Whether the viewer may retry this message once its turn fails or is
+    cancelled: the viewer is its author, it has no author, or the viewer is the
+    owner and its author was an owner before a handover. Write access and the
+    turn's state are not checked.
+    """
+    viewerCanRetry: Boolean!
+    """
     The text supplied by the user or wake event.
     """
     text: String!
@@ -1621,6 +1974,36 @@ type BatchChangeAgentUserMessageThreadEntry implements BatchChangeAgentThreadEnt
     The attachments supplied with the message.
     """
     attachments: [BatchChangeAgentAttachment!]!
+}
+
+"""
+A user instruction added to an existing run while the agent was working.
+"""
+type BatchChangeAgentUserSteerThreadEntry implements BatchChangeAgentThreadEntry {
+    """
+    The entry's position in the thread transcript.
+    """
+    sequence: Int!
+    """
+    The group containing this instruction.
+    """
+    groupID: Int!
+    """
+    The cumulative model usage recorded for this entry.
+    """
+    stats: BatchChangeAgentLLMStats
+    """
+    The timestamp when the entry was created.
+    """
+    createdAt: DateTime!
+    """
+    The text supplied by the user.
+    """
+    text: String!
+    """
+    The instruction receipt ID, absent after its author is deleted.
+    """
+    steerID: ID
 }
 
 """
@@ -1677,6 +2060,10 @@ type BatchChangeAgentAssistantTextThreadEntry implements BatchChangeAgentThreadE
     The assistant text.
     """
     text: String!
+    """
+    A server notice for older clients, rather than model-generated text.
+    """
+    displayOnly: Boolean!
 }
 
 """
@@ -2050,6 +2437,13 @@ type BatchChangeAgentToolApprovalRequest {
     state: String!
 
     """
+    Whether the viewer may decide this pending approval. Any writer decides a
+    publication; only the turn's author decides a secret or merge approval,
+    or the new owner when the author was the owner before a handover.
+    """
+    viewerCanDecide: Boolean!
+
+    """
     The human's decision once made, or null while pending.
     """
     decision: BatchChangeAgentToolApprovalDecision
@@ -2066,7 +2460,7 @@ type BatchChangeAgentToolApprovalRequest {
 }
 
 """
-The reviewed publication and the owner's decision, when one has been made.
+The reviewed publication and the approver's decision, when one has been made.
 """
 type BatchChangeAgentPublicationApproval {
     """
@@ -2075,12 +2469,17 @@ type BatchChangeAgentPublicationApproval {
     mode: BatchChangeAgentPublicationMode!
 
     """
-    Mode that was actually approved, after any owner lowering.
+    Number of workspaces in the immutable reviewed publication.
+    """
+    workspaceCount: Int!
+
+    """
+    Mode that was actually approved, after any approver lowering.
     """
     approvedMode: BatchChangeAgentPublicationMode
 
     """
-    Publication approval scope chosen by the owner.
+    Publication approval scope chosen by the approver.
     """
     approvedScope: BatchChangeAgentPublicationApprovalScope
 
@@ -2155,6 +2554,11 @@ enum BatchChangeAgentInboxFactKind {
     AGENT_CHANGESET_PUBLICATIONS_FINISHED
 
     """
+    Checks of the agent's last publish have settled or remain unresolved after the timeout.
+    """
+    AGENT_PUBLICATION_CHECKS
+
+    """
     A BCA-owned changeset hook execution job failed.
     """
     WORKSPACE_CHANGESET_HOOK_FAILED
@@ -2170,9 +2574,8 @@ enum BatchChangeAgentInboxFactKind {
     WORKSPACE_CHANGESET_HOOK_ATTEMPTS_EXHAUSTED
 
     """
-    A BCA-owned changeset's check state transitioned into passed.
-    The product calls these "checks" to stay agnostic to the system producing
-    them; "CI" remains in this enum value only for backward compatibility.
+    A BCA-owned changeset's check state transitioned into passed. Nothing records
+    this kind; it remains only for wakes stored by older versions.
     """
     CHANGESET_CI_PASSED
 
@@ -2282,4 +2685,89 @@ enum BatchChangeAgentsSortOrder {
     Alphabetical by title.
     """
     TITLE_ASC
+}
+
+"""
+The viewer's standing draft publication approval.
+"""
+type BatchChangeAgentPublicationGrant {
+    """
+    The unique ID for this publication approval.
+    """
+    id: ID!
+    """
+    The number of repositories covered by this approval.
+    """
+    repositoryCount: Int!
+    """
+    Names of approved repositories visible to the viewer.
+    """
+    repositoryNames: [String!]!
+    """
+    When the publication approval was created.
+    """
+    createdAt: DateTime!
+}
+
+"""
+An identity retained across retries of an instruction for the active run.
+A resend with the same clientID returns the original receipt in its current state.
+"""
+input BatchChangeAgentSteerInput {
+    """
+    A client-generated identity retained when retrying this submission.
+    """
+    clientID: String!
+}
+
+"""
+An instruction receipt. Text remains available to its author after a run ends.
+"""
+type BatchChangeAgentSteer {
+    """
+    The stable receipt identity.
+    """
+    id: ID!
+    """
+    The message whose run received this instruction.
+    """
+    targetMessageID: ID!
+    """
+    The identity provided by the submitting client.
+    """
+    clientID: String!
+    """
+    The author's original instruction, without model-only labels.
+    """
+    text: String!
+    """
+    The instruction's durable delivery state.
+    """
+    state: BatchChangeAgentSteerState!
+    """
+    When the server accepted this instruction.
+    """
+    createdAt: DateTime!
+}
+
+"""
+The durable lifecycle of an instruction submitted to a running agent.
+"""
+enum BatchChangeAgentSteerState {
+    """
+    Waiting to be added to model context.
+    """
+    PENDING
+    """
+    Recorded in the transcript for model context and retry replay.
+    """
+    RECORDED
+    """
+    Withdrawn or discarded by its author.
+    """
+    WITHDRAWN
+    """
+    Returned to its author because the run ended before recording it.
+    """
+    RETURNED
 }

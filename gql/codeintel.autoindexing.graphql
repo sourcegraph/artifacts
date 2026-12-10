@@ -157,6 +157,14 @@ extend type Mutation {
     Updates the indexing configuration associated with a repository.
     """
     updateRepositoryIndexConfiguration(repository: ID!, configuration: String!): EmptyResponse
+
+    """
+    Resets the indexing configuration associated with a repository by deleting its
+    explicit configuration, so that index jobs are inferred from the repository contents
+    again. Returns the repository's index configuration after the reset, which only
+    carries the inferred configuration.
+    """
+    resetRepositoryIndexConfiguration(repository: ID!): IndexConfiguration!
 }
 
 extend type Repository {
@@ -876,6 +884,13 @@ type IndexConfiguration {
     The raw JSON-encoded index configuration as inferred by the auto-indexer.
     """
     inferredConfiguration: InferredConfiguration
+
+    """
+    The auto-indexing configuration agent run that wrote the current
+    configuration. Null when an administrator wrote it, when there is no
+    configuration, or for non-administrators.
+    """
+    agentRun: CodeIntelIndexingAgentRun
 }
 
 """

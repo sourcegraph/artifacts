@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS change_request_analysis_jobs_history_lookup_idx;

@@ -73,6 +73,20 @@ extend type Query {
     changeRequestReport(id: ID!): ChangeRequestReport
 
     """
+    EXPERIMENTAL: The distinct prompts the viewer requested review reports
+    with, for any change request, most recently used first. Considers the
+    viewer's 100 newest reports. Unlike reports, prompts are returned even if a
+    report's repository is no longer available to the viewer, because the
+    viewer wrote them.
+    """
+    viewerRecentReportPrompts(
+        """
+        The most prompts to return, at most 50.
+        """
+        first: Int = 20
+    ): [String!]!
+
+    """
     EXPERIMENTAL: Looks up a synchronized code-host change request by repository
     and number. Returns null if it does not exist or the viewer can't access its
     repository (see changeRequests). Only signed-in users can look up change
@@ -89,6 +103,28 @@ extend type Query {
         """
         number: Int!
     ): ChangeRequest
+
+    """
+    EXPERIMENTAL: Searches the labels of change requests, ordered by exact
+    matches, then names that start with the text, then the rest by name.
+    Labels whose names differ only in case are one label. The viewer only sees
+    labels of repositories they can access on Sourcegraph (see changeRequests);
+    each label has the spelling and color of the accessible repository where it
+    was seen most recently. Labels that change requests no longer have can
+    still appear for up to a day. Only signed-in users can search labels, and
+    only while the bacon feature flag is enabled. Currently supports GitHub.
+    """
+    changeRequestLabels(
+        """
+        Matches labels whose names contain the text, ignoring case. Empty
+        matches all labels.
+        """
+        query: String!
+        """
+        Returns the first n labels. Must be between 1 and 100.
+        """
+        first: Int = 20
+    ): [ChangeRequestLabel!]!
 
     """
     EXPERIMENTAL: Searches the code-host teams that change requests requested a
@@ -202,6 +238,11 @@ input ChangeRequestFilter {
     """
     requestedReviewers: ChangeRequestParticipantCollectionComparator
     """
+    The code host's overall review status as of the last synchronization. Does
+    not imply a state filter. Currently supports GitHub.
+    """
+    reviewStatus: ChangeRequestReviewStatusComparator
+    """
     The repository name on the code host, such as owner/name.
     """
     repository: ChangeRequestStringComparator
@@ -238,6 +279,31 @@ input ChangeRequestFilter {
     dismissed.
     """
     id: ChangeRequestIDComparator
+    """
+    The change request's labels, by name, ignoring case. Currently supports
+    GitHub.
+    """
+    labels: ChangeRequestLabelComparator
+}
+
+"""
+Compares a change request's labels by name, ignoring case. Lists contain at
+most 20 names. A name that no change request has matches nothing and excludes
+nothing.
+"""
+input ChangeRequestLabelComparator {
+    """
+    Has any of the given labels. An empty list is unrestricted.
+    """
+    some: [String!]
+    """
+    Has all of the given labels. An empty list is unrestricted.
+    """
+    all: [String!]
+    """
+    Has none of the given labels.
+    """
+    none: [String!]
 }
 
 """
@@ -270,6 +336,21 @@ input ChangeRequestStateComparator {
     Is none of the given states.
     """
     nin: [ChangeRequestState!]
+}
+
+"""
+Compares a change request's review status. A null element stands for change
+requests without a review status, for which ChangeRequest.reviewStatus is null.
+"""
+input ChangeRequestReviewStatusComparator {
+    """
+    Is any of the given review statuses. An empty list is unrestricted.
+    """
+    in: [ChangeRequestReviewStatus]
+    """
+    Is none of the given review statuses.
+    """
+    nin: [ChangeRequestReviewStatus]
 }
 
 """
@@ -422,6 +503,11 @@ type CodeHostTeam {
     The URL of the team on the code host.
     """
     url: String!
+    """
+    The team's reviewer ID, to send to removeChangeRequestReviewRequests, or
+    null when Sourcegraph doesn't know the team's code-host ID yet.
+    """
+    reviewerID: ID
 }
 
 """
@@ -530,7 +616,21 @@ type ChangeRequest {
     """
     The code-host users from whom a review is currently requested.
     """
-    requestedReviewers: [Person!]!
+    requestedReviewers: [Person!]! @deprecated(reason: "Use reviewers, which also lists who reviewed.")
+    """
+    The reviewer IDs of requestedReviewers, in the same order, to send to
+    removeChangeRequestReviewRequests. An ID is null when the code host's
+    snapshot doesn't identify the user.
+    """
+    requestedReviewerIDs: [ID]! @deprecated(reason: "Use the reviewerID of reviewers.")
+    """
+    The code-host users from whom a review is currently requested or who
+    reviewed the changeset, including reviews that only commented, once each,
+    ordered by login.
+    A reviewer whose review was requested again keeps their earlier review.
+    Teams are in requestedReviewerTeams. Currently supports GitHub.
+    """
+    reviewers: [ChangeRequestReviewer!]!
     """
     The slugs of the code-host teams whose review is currently requested.
     """
@@ -541,9 +641,47 @@ type ChangeRequest {
     """
     requestedReviewerTeams: [CodeHostTeam!]!
     """
-    The change request's labels.
+    Users and teams from whom the viewer can request a review of this
+    changeset, whose names match the query. Contacts the code host with the
+    viewer's linked account. Users come from the code host, excluding the
+    author, and teams are those of the repository's organization that
+    changesets requested a review from; users come before teams. With an
+    empty query, it instead lists the users and teams that the author's recent
+    changesets in the repository most often requested a review from or got one
+    from, then the code host's suggested reviewers. Currently supports GitHub.
+    Null with an error when they can't be loaded, such as when the code host
+    fails, so that the error leaves the rest of the changeset.
     """
-    labels: [String!]!
+    reviewerCandidates(
+        """
+        Matches users by login or name, and teams by organization and slug.
+        """
+        query: String = ""
+        """
+        The maximum number of users, and separately of teams. At most 100.
+        """
+        first: Int = 20
+    ): [ChangeRequestReviewerCandidate!]
+    """
+    Sourcegraph users whose usernames or display names match the query, to
+    mention in a comment on this changeset, except the viewer. Users who can't
+    see the changeset are listed too, but aren't notified when they're
+    mentioned. Empty on Sourcegraph.com.
+    """
+    mentionCandidates(
+        """
+        Matches users by username or display name.
+        """
+        query: String = ""
+        """
+        The maximum number of users. At most 20.
+        """
+        first: Int = 10
+    ): [User!]!
+    """
+    The change request's labels, ordered by name.
+    """
+    labels: [ChangeRequestLabel!]!
     """
     The name of the branch containing the changes.
     """
@@ -581,6 +719,11 @@ type ChangeRequest {
     When the change request was merged, or null if it was not merged.
     """
     mergedAt: DateTime
+    """
+    The code-host user who merged the change request, or null if it was not
+    merged or the code host does not say. Currently supports GitHub.
+    """
+    mergedBy: Person
     """
     The code host's diff statistics as of the last synchronization, or null if
     the code host did not report them. Currently supports GitHub.
@@ -627,6 +770,13 @@ type ChangeRequest {
     """
     reviews: [ChangeRequestReview!]!
     """
+    The viewer's review among reviews, matched by their linked code-host
+    account, or null if they have none there or have no linked account. Like
+    reviews, excludes comment-only and dismissed reviews. Currently supports
+    GitHub.
+    """
+    viewerReview: ChangeRequestReview
+    """
     EXPERIMENTAL: The viewer's review reports for this change request, for any
     head, newest first. At most 50. Empty if the repository is not available to
     the viewer.
@@ -672,30 +822,20 @@ type ChangeRequest {
         before: String
     ): ChangeRequestReviewThreadConnection!
     """
-    EXPERIMENTAL: Messages in the change request's chat. Chat messages are
-    stored only in Sourcegraph, not posted to the code host. Empty if the
-    repository is not available to the viewer.
+    EXPERIMENTAL: How many comments reviewThreads has. Null where reviewThreads
+    is unavailable, such as with sub-repository permissions or until the
+    synchronization's comments are merged.
     """
-    chatMessages(
-        """
-        Returns the first n messages. Must be between 1 and 100, and cannot be
-        combined with last.
-        """
-        first: Int
-        """
-        Opaque cursor from pageInfo.endCursor. Returns messages after it.
-        """
-        after: String
-        """
-        Returns the last n messages, such as the most recent ones. Must be
-        between 1 and 100, and cannot be combined with first.
-        """
-        last: Int
-        """
-        Opaque cursor from pageInfo.startCursor. Returns messages before it.
-        """
-        before: String
-    ): ChangeRequestChatMessageConnection!
+    commentCount: Int
+    """
+    EXPERIMENTAL: How many comments in reviewThreads the viewer hasn't read,
+    that is, those whose viewerHasRead is false. Always 0 unless the viewer
+    participates in the change request: the viewer wrote one of its comments,
+    viewerIsAuthor is true, or viewerReview is set. Null where reviewThreads is
+    unavailable, such as with sub-repository permissions or until the
+    synchronization's comments are merged.
+    """
+    viewerUnreadCommentCount: Int
 }
 
 """
@@ -714,21 +854,6 @@ type ChangeRequestDeepSearchConversation {
     The change request's head when the conversation was started.
     """
     headOID: GitObjectID!
-}
-
-"""
-A page of chat messages. Nodes are always oldest first, whether paging forward
-or backward.
-"""
-type ChangeRequestChatMessageConnection {
-    """
-    The messages in this page.
-    """
-    nodes: [ChangeRequestChatMessage!]!
-    """
-    Pagination information.
-    """
-    pageInfo: ConnectionPageInfo!
 }
 
 """
@@ -842,47 +967,6 @@ enum ChangeRequestCISyncState {
     READY
     ERROR
     UNSUPPORTED
-}
-
-"""
-EXPERIMENTAL: A message in a change request's chat.
-"""
-type ChangeRequestChatMessage {
-    """
-    The unique ID of the message.
-    """
-    id: ID!
-    """
-    The user who sent the message, or null if they were deleted.
-    """
-    author: User
-    """
-    The message text, in Markdown. Clients must sanitize it before rendering
-    it as HTML.
-    """
-    body: String!
-    """
-    The change request's head when the message was sent.
-    """
-    headOID: GitObjectID!
-    """
-    When the message was sent.
-    """
-    createdAt: DateTime!
-    """
-    When the author last edited the message, or null if they never did.
-    """
-    editedAt: DateTime
-    """
-    Whether the viewer can delete the message. Only its author can.
-    """
-    viewerCanDelete: Boolean!
-    """
-    When the viewer can no longer edit the message, or null if they can't
-    edit it because they didn't send it. Its author can edit it for 30 minutes
-    after sending it, so this may be in the past.
-    """
-    viewerCanEditUntil: DateTime
 }
 
 """
@@ -1033,6 +1117,14 @@ type ChangeRequestReviewThreadConnection {
     Pagination information.
     """
     pageInfo: ConnectionPageInfo!
+    """
+    EXPERIMENTAL: The newest comment in any discussion, not only this page's, as
+    of this page, or null if there are none. Once the viewer has seen the
+    discussion, pass the first page's marker to markChangeRequestDiscussionRead,
+    so that comments stored after loading stay unread. Later pages can report a
+    newer marker for comments posted while paginating.
+    """
+    viewerReadMarker: ID
 }
 
 """
@@ -1065,6 +1157,74 @@ type ChangeRequestReviewComment {
     When the comment was last updated on the code host.
     """
     updatedAt: DateTime!
+    """
+    EXPERIMENTAL: Whether the viewer has seen the comment, based on where they
+    last marked the discussion read with markChangeRequestDiscussionRead. Always
+    true for the viewer's own comments. False for every other comment of a
+    change request whose discussion the viewer never marked read. Edits don't
+    make a comment unread.
+    """
+    viewerHasRead: Boolean!
+    """
+    EXPERIMENTAL: Whether the code host has the comment's latest text or
+    deletion. Comments written in Sourcegraph are stored first and posted to
+    the code host in the background.
+    """
+    syncState: ChangeRequestCommentSyncState!
+    """
+    EXPERIMENTAL: Why posting the comment to the code host failed, when
+    syncState is FAILED.
+    """
+    syncError: String
+    """
+    EXPERIMENTAL: Whether the viewer can edit and delete the comment, which
+    only its author can.
+    """
+    viewerCanEdit: Boolean!
+    """
+    EXPERIMENTAL: The comment's emoji reactions, one per emoji in the order
+    each emoji was first added. Reactions with an emoji the code host supports
+    sync with the code host; the others stay in Sourcegraph.
+    """
+    reactions: [ChangeRequestCommentReaction!]!
+}
+
+"""
+EXPERIMENTAL: The reactions to a change request comment with one emoji.
+"""
+type ChangeRequestCommentReaction {
+    """
+    The emoji, such as 👍.
+    """
+    emoji: String!
+    """
+    Whether the viewer reacted with the emoji.
+    """
+    viewerHasReacted: Boolean!
+    """
+    The people who reacted with the emoji, in the order they did. Like comment
+    authors, they're people rather than users, so that reactions synchronized
+    from the code host can include people without a Sourcegraph account.
+    """
+    reactors: [Person!]!
+}
+
+"""
+Whether the code host has a comment's latest text or deletion.
+"""
+enum ChangeRequestCommentSyncState {
+    """
+    The code host has it.
+    """
+    SYNCED
+    """
+    It is being posted to the code host.
+    """
+    PENDING
+    """
+    The code host refused it or didn't respond.
+    """
+    FAILED
 }
 
 """
@@ -1084,6 +1244,49 @@ enum ChangeRequestReviewStatus {
     The code host requires more approving reviews.
     """
     REVIEW_REQUIRED
+}
+
+"""
+A code-host user's review request and latest review of a change request.
+"""
+type ChangeRequestReviewer {
+    """
+    The code-host user.
+    """
+    reviewer: Person!
+    """
+    The reviewer ID to send to removeChangeRequestReviewRequests, or null when
+    the code host doesn't identify the user.
+    """
+    reviewerID: ID
+    """
+    Whether a review is currently requested from the user.
+    """
+    requested: Boolean!
+    """
+    Whether the user submitted reviews that only commented, without approving
+    the change request or requesting changes. The code host lists them as a
+    reviewer too.
+    """
+    commented: Boolean!
+    """
+    The user's latest review that approved the change request or requested
+    changes, or null if they have none.
+    """
+    review: ChangeRequestReview
+    """
+    Whether the viewer can nudge the user to review with
+    nudgeChangeRequestReviewers: the viewer is the author of the open, ready
+    for review change request, and its review is requested from the user,
+    whose code-host account a Sourcegraph user linked. A recent nudge can delay
+    it until nudgeAvailableAt.
+    """
+    viewerCanNudge: Boolean!
+    """
+    When the viewer can nudge the user again, while a nudge within the last
+    hour prevents it, or null. Only set when viewerCanNudge is true.
+    """
+    nudgeAvailableAt: DateTime
 }
 
 """
@@ -1185,6 +1388,25 @@ type ChangeRequestFileGrouping {
     Files are filtered by the viewer's current permissions.
     """
     groups: [ChangeRequestFileGroup!]!
+    """
+    Up to three review files most central to the change, in reading order. They
+    also lead the REVIEW group. Empty until a complete result exists. Files are
+    filtered by the viewer's current permissions.
+    """
+    coreFiles: [ChangedFile!]!
+    """
+    The review files the author marked as important for reviewers, in the
+    order they were marked. They lead the REVIEW group in that order, and stay
+    marked in later revisions while they still change. Files are filtered by
+    the viewer's current permissions.
+    """
+    markedFiles: [ChangedFile!]!
+    """
+    One plain-text sentence saying what the change does, written from the diff.
+    Null until a complete result exists, if none was written, or if the viewer
+    cannot see every changed file, because the sentence may describe them.
+    """
+    intent: String
 }
 
 """
@@ -1447,8 +1669,11 @@ type ReviewDescriptionLinkRule {
     """
     keyPrefix: String!
     """
-    The absolute HTTP(S) URL that a reference links to, with <num> replaced by
-    the reference's identifier.
+    The absolute HTTP(S) URL, or the path on this instance, that a reference
+    links to. <num> is replaced by the reference's identifier, <repo> by the
+    repository of the changeset on the code host, such as owner/name, and
+    <host> by the changeset's code host as it appears in changeset URLs, such
+    as gh for github.com.
     """
     urlTemplate: String!
     """
@@ -1468,8 +1693,12 @@ input CreateReviewDescriptionLinkRuleInput {
     """
     keyPrefix: String!
     """
-    The absolute HTTP(S) URL that a reference links to. It must contain <num>,
-    which is replaced by the reference's identifier.
+    The absolute HTTP(S) URL, or the path on this instance starting with /,
+    that a reference links to. It must contain <num>, which is replaced by the
+    reference's identifier. It may contain <repo> and <host> outside of the
+    host, which are replaced by the repository of the changeset on the code
+    host, such as owner/name, and by its code host as it appears in changeset
+    URLs, such as gh for github.com.
     """
     urlTemplate: String!
     """
@@ -1510,11 +1739,37 @@ extend type Mutation {
     """
     updateChangeRequestDescription(input: UpdateChangeRequestDescriptionInput!): ChangeRequest!
     """
+    EXPERIMENTAL: Updates a changeset's title as the viewer's linked code-host
+    account. Removes surrounding whitespace, and rejects empty and multi-line
+    titles. Checks the live title against expectedTitle before writing. The
+    code host enforces permissions. Conflict detection is best effort: a
+    concurrent edit on the host between the check and write can be overwritten.
+    """
+    updateChangeRequestTitle(input: UpdateChangeRequestTitleInput!): ChangeRequest!
+    """
     EXPERIMENTAL: Merges one changeset as the viewer's linked code-host account.
     Rechecks readiness and atomically requires the displayed head to match.
     Requires the same access as changeRequest. Does not bypass code-host rules.
     """
     mergeChangeRequest(input: MergeChangeRequestInput!): ChangeRequest!
+    """
+    EXPERIMENTAL: Turns on the code host's auto-merge for one blocked changeset
+    as the viewer's linked code-host account, so that the code host merges it
+    once nothing blocks merging, such as missing reviews or pending checks.
+    Rechecks readiness, and turns it on only if the displayed head is still
+    the head. Commits pushed afterwards don't turn it off on GitHub, unless
+    the pusher can't write to the repository. Succeeds without a change if
+    auto-merge is already on. Requires the same
+    access as changeRequest. Currently supports GitHub.
+    """
+    enableChangeRequestAutoMerge(input: EnableChangeRequestAutoMergeInput!): ChangeRequest!
+    """
+    EXPERIMENTAL: Turns off the code host's auto-merge for one changeset as the
+    viewer's linked code-host account. Succeeds without a change if auto-merge
+    is already off. Requires the same access as changeRequest; the code host
+    enforces permissions. Currently supports GitHub.
+    """
+    disableChangeRequestAutoMerge(input: DisableChangeRequestAutoMergeInput!): ChangeRequest!
     """
     EXPERIMENTAL: Marks one draft changeset ready for review as the viewer's
     linked code-host account. Succeeds without a change if it is already ready
@@ -1523,21 +1778,66 @@ extend type Mutation {
     """
     markChangeRequestReadyForReview(input: MarkChangeRequestReadyForReviewInput!): ChangeRequest!
     """
+    EXPERIMENTAL: Converts one open changeset back to a draft as the viewer's
+    linked code-host account. Succeeds without a change if it is already a
+    draft. Closed changesets must be reopened first. Requires the same access
+    as changeRequest; the code host enforces permissions. Currently supports
+    GitHub.
+    """
+    convertChangeRequestToDraft(input: ConvertChangeRequestToDraftInput!): ChangeRequest!
+    """
+    EXPERIMENTAL: Closes one open changeset without merging it, as the viewer's
+    linked code-host account. Succeeds without a change if it is already
+    closed. Requires the same access as changeRequest; the code host enforces
+    permissions. Currently supports GitHub.
+    """
+    closeChangeRequest(input: CloseChangeRequestInput!): ChangeRequest!
+    """
+    EXPERIMENTAL: Reopens one closed changeset as the viewer's linked code-host
+    account. Succeeds without a change if it is already open. Requires the same
+    access as changeRequest; the code host enforces permissions. Currently
+    supports GitHub.
+    """
+    reopenChangeRequest(input: ReopenChangeRequestInput!): ChangeRequest!
+    """
+    EXPERIMENTAL: Requests reviews of one open changeset as the viewer's
+    linked code-host account, in addition to the reviewers already requested.
+    Requires the same access as changeRequest; the code host enforces
+    permissions. Currently supports GitHub.
+    """
+    requestChangeRequestReviews(input: RequestChangeRequestReviewsInput!): ChangeRequest!
+    """
+    EXPERIMENTAL: Removes review requests of one open changeset as the viewer's
+    linked code-host account. Reviewers that the changeset doesn't request are
+    ignored. Requires the same access as changeRequest; the code host enforces
+    permissions. Currently supports GitHub.
+    """
+    removeChangeRequestReviewRequests(input: RemoveChangeRequestReviewRequestsInput!): ChangeRequest!
+    """
+    EXPERIMENTAL: Nudges requested reviewers of one open changeset to review it,
+    in Sourcegraph, by email, and in Slack, like a new review request. Only the
+    changeset's author can nudge, and each reviewer at most once an hour, so
+    reviewers that can't be nudged now are ignored. Teams can't be nudged.
+    Requires the same access as changeRequest. Currently supports GitHub.
+    """
+    nudgeChangeRequestReviewers(input: NudgeChangeRequestReviewersInput!): ChangeRequest!
+    """
     EXPERIMENTAL: Moves one file to a review category for all viewers. Only
     the author may edit; the synchronized base and head must still match.
     """
     moveChangeRequestFile(input: MoveChangeRequestFileInput!): ChangeRequestFileGrouping!
     """
-    EXPERIMENTAL: Reports whether the viewer is looking at, reviewing, and
-    typing a chat message about a change request in one browser session, and
-    returns the users looking at it or who looked at it in the last 4 hours:
-    the viewer first, then those looking at it, and the rest most recent first.
-    Clients report active about every 15 seconds while the page is visible, or
-    every 5 seconds while others are looking at it, and inactive when it is
-    hidden or closed. A session stops counting 45 seconds after its last active
-    report.
+    EXPERIMENTAL: Marks one file as important for reviewers, moving it to the
+    REVIEW group, or unmarks it, leaving it in REVIEW. Shown to all viewers.
+    Only the author may edit; the synchronized base and head must still match.
     """
-    reportChangeRequestPresence(input: ReportChangeRequestPresenceInput!): [ChangeRequestViewer!]!
+    markChangeRequestFileImportant(input: MarkChangeRequestFileImportantInput!): ChangeRequestFileGrouping!
+    """
+    EXPERIMENTAL: Marks the viewer's discussion of a change request read up to
+    and including a comment. Comments stored after it stay unread. Never moves
+    the read position back, so an older comment changes nothing.
+    """
+    markChangeRequestDiscussionRead(input: MarkChangeRequestDiscussionReadInput!): EmptyResponse!
     """
     EXPERIMENTAL: Requests a review report of the change request's current
     synchronized head, shaped by the viewer's prompt. Generation is
@@ -1546,44 +1846,57 @@ extend type Mutation {
     """
     createChangeRequestReport(input: CreateChangeRequestReportInput!): ChangeRequestReport!
     """
-    EXPERIMENTAL: Sends a message to the change request's chat as the viewer.
-    The message is stored only in Sourcegraph, not posted to the code host.
-    """
-    sendChangeRequestChatMessage(input: SendChangeRequestChatMessageInput!): ChangeRequestChatMessage!
-    """
-    EXPERIMENTAL: Deletes one of the viewer's own chat messages.
-    """
-    deleteChangeRequestChatMessage(input: DeleteChangeRequestChatMessageInput!): EmptyResponse!
-    """
-    EXPERIMENTAL: Replaces the text of one of the viewer's own chat messages,
-    which is possible for 30 minutes after sending it. Mentions added by
-    editing don't notify anyone.
-    """
-    editChangeRequestChatMessage(input: EditChangeRequestChatMessageInput!): ChangeRequestChatMessage!
-    """
     EXPERIMENTAL: Submits a review for a code-host change request. The initial
     implementation supports GitHub pull requests only.
     """
     submitChangeRequestReview(input: SubmitChangeRequestReviewInput!): SubmitChangeRequestReviewPayload!
     """
+    EXPERIMENTAL: Posts a general conversation comment as the viewer, independently
+    of any pending review. Initially supports GitHub pull requests only.
+    """
+    addChangeRequestComment(input: AddChangeRequestCommentInput!): ChangeRequestCommentPayload!
+    """
     EXPERIMENTAL: Starts a thread of inline comments on a change request's
-    diff as the viewer's linked code-host account. The comment is posted
-    immediately. Currently supports GitHub.
+    diff. The comment is stored immediately and posted to the code host in the
+    background, as the viewer's linked code-host account. Currently supports
+    GitHub.
     """
     addChangeRequestReviewThread(input: AddChangeRequestReviewThreadInput!): ChangeRequestReviewCommentPayload!
     """
-    EXPERIMENTAL: Replies to a thread of inline comments as the viewer's linked
-    code-host account. Currently supports GitHub.
+    EXPERIMENTAL: Replies to a thread. The reply is stored immediately and
+    posted in the background as the viewer's linked code-host account. A reply to a PR-level comment or review summary is posted as a new PR-level
+    comment, since the code host has no threads for these. Currently supports
+    GitHub.
     """
     replyToChangeRequestReviewThread(input: ReplyToChangeRequestReviewThreadInput!): ChangeRequestReviewCommentPayload!
     """
-    EXPERIMENTAL: Deletes a comment of a change request review thread as the
-    viewer's linked code-host account, if the code host allows it. Currently
-    supports GitHub.
+    EXPERIMENTAL: Deletes a comment that the viewer wrote, and deletes it on
+    the code host in the background. Currently supports GitHub.
     """
     deleteChangeRequestReviewComment(
         input: DeleteChangeRequestReviewCommentInput!
     ): DeleteChangeRequestReviewCommentPayload!
+    """
+    EXPERIMENTAL: Replaces the body of a comment that the viewer wrote, and
+    edits it on the code host in the background. Review summaries can't be
+    edited. Currently supports GitHub.
+    """
+    updateChangeRequestReviewComment(
+        input: UpdateChangeRequestReviewCommentInput!
+    ): UpdateChangeRequestReviewCommentPayload!
+    """
+    EXPERIMENTAL: Adds the viewer's reaction to a comment. Adding a reaction the
+    viewer already added changes nothing. A reaction with an emoji the code
+    host supports is added there too, in the background, as the viewer. The
+    emoji must be one of the reactions that Sourcegraph offers.
+    """
+    addChangeRequestCommentReaction(input: ChangeRequestCommentReactionInput!): ChangeRequestCommentReactionPayload!
+    """
+    EXPERIMENTAL: Removes the viewer's reaction from a comment, and from the
+    code host in the background if it has it. Removing a reaction that doesn't
+    exist changes nothing.
+    """
+    removeChangeRequestCommentReaction(input: ChangeRequestCommentReactionInput!): ChangeRequestCommentReactionPayload!
     """
     EXPERIMENTAL: Connects Semgrep to show security scan results on
     changesets, replacing any existing connection. Requires the
@@ -1646,11 +1959,124 @@ type CodeHostCapabilities {
     """
     editDescription: ChangeRequestActionSupport!
     """
+    Whether Sourcegraph implements title editing for this code host. Does not
+    inspect credentials or contact the host. The mutation enforces permissions
+    and code-host restrictions when saving.
+    """
+    editTitle: ChangeRequestActionSupport!
+    """
     Checks live merge readiness for the reviewed head with the viewer's linked
     account. Unsupported hosts return no methods and an explanation directing
     the viewer to the code host. Only queried capabilities contact the host.
     """
     mergeOptions(expectedHeadOID: GitObjectID!): ChangeRequestMergeOptions!
+    """
+    Whether Sourcegraph implements requesting and removing reviewers for this
+    code host. Does not inspect credentials or contact the host. The mutations
+    enforce permissions and code-host restrictions.
+    """
+    editReviewers: ChangeRequestActionSupport!
+}
+
+"""
+A user or team from whom a review of a changeset can be requested.
+"""
+type ChangeRequestReviewerCandidate {
+    """
+    The reviewer ID to send to requestChangeRequestReviews.
+    """
+    id: ID!
+    """
+    Whether this is a user or a team.
+    """
+    kind: ChangeRequestReviewerKind!
+    """
+    The user's login, or the team's organization and slug, such as acme/backend.
+    """
+    name: String!
+    """
+    The user's display name on the code host, or null for teams and users without one.
+    """
+    displayName: String
+    """
+    The user's avatar on the code host, or null for teams.
+    """
+    avatarURL: String
+}
+
+"""
+A label of change requests.
+"""
+type ChangeRequestLabel {
+    """
+    The label's name.
+    """
+    name: String!
+    """
+    The label's color as #rrggbb, or null if the code host has none.
+    """
+    color: String
+    """
+    The label's description, or null if it has none.
+    """
+    description: String
+}
+
+"""
+Whether a reviewer is a user or a team.
+"""
+enum ChangeRequestReviewerKind {
+    """
+    A code-host user.
+    """
+    USER
+    """
+    A code-host team.
+    """
+    TEAM
+}
+
+"""
+A request for reviews of one changeset.
+"""
+input RequestChangeRequestReviewsInput {
+    """
+    The changeset to request reviews of.
+    """
+    changeRequest: ID!
+    """
+    The reviewer IDs of the reviewers, from ChangeRequest.reviewerCandidates.
+    """
+    reviewers: [ID!]!
+}
+
+"""
+Review requests to remove from one changeset.
+"""
+input RemoveChangeRequestReviewRequestsInput {
+    """
+    The changeset to remove review requests from.
+    """
+    changeRequest: ID!
+    """
+    The reviewer IDs of the reviewers, from ChangeRequestReviewer.reviewerID
+    and CodeHostTeam.reviewerID.
+    """
+    reviewers: [ID!]!
+}
+
+"""
+Reviewers of one changeset to nudge.
+"""
+input NudgeChangeRequestReviewersInput {
+    """
+    The changeset whose reviewers to nudge.
+    """
+    changeRequest: ID!
+    """
+    The reviewer IDs of the users, from ChangeRequestReviewer.reviewerID.
+    """
+    reviewers: [ID!]!
 }
 
 """
@@ -1682,6 +2108,24 @@ input UpdateChangeRequestDescriptionInput {
 }
 
 """
+The title to save.
+"""
+input UpdateChangeRequestTitleInput {
+    """
+    The changeset to edit.
+    """
+    changeRequest: ID!
+    """
+    The new title. Surrounding whitespace is removed.
+    """
+    title: String!
+    """
+    The title the viewer started editing, used to detect stale edits.
+    """
+    expectedTitle: String!
+}
+
+"""
 Live merge methods available to the viewer for a specific changeset head.
 """
 type ChangeRequestMergeOptions {
@@ -1698,6 +2142,17 @@ type ChangeRequestMergeOptions {
     Why merging is blocked, or an empty string when it is available.
     """
     reason: String!
+    """
+    Methods to send to enableChangeRequestAutoMerge, in preferred order. Empty
+    unless merging is BLOCKED, the code host allows auto-merge for the
+    repository, and auto-merge isn't on yet.
+    """
+    autoMergeMethods: [ChangeRequestMergeMethod!]!
+    """
+    Whether the code host will merge the changeset automatically once nothing
+    blocks merging.
+    """
+    autoMergeEnabled: Boolean!
 }
 
 """
@@ -1756,6 +2211,35 @@ input MergeChangeRequestInput {
 }
 
 """
+A request to merge exactly the displayed head of one changeset automatically
+once nothing blocks merging.
+"""
+input EnableChangeRequestAutoMergeInput {
+    """
+    The changeset to merge automatically.
+    """
+    changeRequest: ID!
+    """
+    The head commit the viewer reviewed. Must still match on the code host.
+    """
+    expectedHeadOID: GitObjectID!
+    """
+    The ID of one of the methods returned by codeHostCapabilities.mergeOptions.autoMergeMethods.
+    """
+    method: String!
+}
+
+"""
+A request to stop merging one changeset automatically.
+"""
+input DisableChangeRequestAutoMergeInput {
+    """
+    The changeset to stop merging automatically.
+    """
+    changeRequest: ID!
+}
+
+"""
 A request to mark one draft changeset ready for review.
 """
 input MarkChangeRequestReadyForReviewInput {
@@ -1763,65 +2247,57 @@ input MarkChangeRequestReadyForReviewInput {
     The changeset to mark ready for review.
     """
     changeRequest: ID!
+    """
+    Reviewers to request a review from once it's ready for review, as with
+    requestChangeRequestReviews. If requesting them fails, the changeset stays
+    ready for review and the mutation returns an error.
+    """
+    reviewers: [ID!] = []
 }
 
 """
-A presence report for one browser session of a change request page.
+A request to convert one open changeset back to a draft.
 """
-input ReportChangeRequestPresenceInput {
+input ConvertChangeRequestToDraftInput {
     """
-    The change request being looked at.
+    The changeset to convert to a draft.
+    """
+    changeRequest: ID!
+}
+
+"""
+A request to close one changeset without merging it.
+"""
+input CloseChangeRequestInput {
+    """
+    The changeset to close.
+    """
+    changeRequest: ID!
+}
+
+"""
+A request to reopen one closed changeset.
+"""
+input ReopenChangeRequestInput {
+    """
+    The changeset to reopen.
+    """
+    changeRequest: ID!
+}
+
+"""
+Where the viewer stopped reading a change request's discussion.
+"""
+input MarkChangeRequestDiscussionReadInput {
+    """
+    The change request.
     """
     changeRequest: ID!
     """
-    A client-generated identifier of the browser session, such as one per tab,
-    so that a user stays present while any of their sessions is active. At
-    most 64 characters.
+    The newest comment the viewer was shown, usually the first page's
+    ChangeRequestReviewThreadConnection.viewerReadMarker. It may be deleted.
     """
-    session: String!
-    """
-    Whether the session is looking at the change request. False removes the
-    session immediately.
-    """
-    active: Boolean!
-    """
-    Whether the session is writing a review of the change request. Only an
-    active session can be reviewing.
-    """
-    reviewing: Boolean = false
-    """
-    Whether the session is typing a chat message about the change request.
-    Only an active session can be typing.
-    """
-    typing: Boolean = false
-}
-
-"""
-A user who is looking at, or recently looked at, a change request.
-"""
-type ChangeRequestViewer {
-    """
-    The user.
-    """
-    user: User!
-    """
-    Whether any of the user's sessions is looking at the change request now.
-    """
-    active: Boolean!
-    """
-    Whether any of the user's sessions is writing a review of the change
-    request now.
-    """
-    reviewing: Boolean!
-    """
-    Whether any of the user's sessions is typing a chat message about the
-    change request now.
-    """
-    typing: Boolean!
-    """
-    When the user last looked at the change request.
-    """
-    lastViewedAt: DateTime!
+    upTo: ID!
 }
 
 """
@@ -1841,47 +2317,13 @@ input CreateChangeRequestReportInput {
     How much investigation the agent may do.
     """
     effort: ChangeRequestReportEffort!
-}
-
-"""
-A message to send to a change request's chat.
-"""
-input SendChangeRequestChatMessageInput {
     """
-    The change request whose chat to send the message to.
+    EXPERIMENTAL: Makes the request a follow-up question about this report of
+    the same change request, which the prompt asks. The answer covers the
+    report's revision. Only the report's creator may ask, at most 20 times per
+    report, once the report is COMPLETED.
     """
-    changeRequest: ID!
-    """
-    The message text, in Markdown. Must not be blank; at most 4,000 characters.
-    Surrounding whitespace is removed.
-    """
-    body: String!
-}
-
-"""
-A chat message to edit.
-"""
-input EditChangeRequestChatMessageInput {
-    """
-    The message to edit. It must have been sent by the viewer in the last 30
-    minutes.
-    """
-    message: ID!
-    """
-    The new message text, in Markdown. Must not be blank; at most 4,000
-    characters. Surrounding whitespace is removed.
-    """
-    body: String!
-}
-
-"""
-A chat message to delete.
-"""
-input DeleteChangeRequestChatMessageInput {
-    """
-    The message to delete. It must have been sent by the viewer.
-    """
-    message: ID!
+    parent: ID
 }
 
 """
@@ -1983,6 +2425,12 @@ type ChangeRequestReport {
     When the report or its document last changed.
     """
     updatedAt: DateTime!
+    """
+    EXPERIMENTAL: The follow-up questions asked about the report, oldest first.
+    A follow-up is itself a report: its prompt is the question and its
+    document is the answer, with one section. Empty for a follow-up.
+    """
+    followUps: [ChangeRequestReport!]!
 }
 
 """
@@ -2012,6 +2460,33 @@ input MoveChangeRequestFileInput {
 }
 
 """
+An author-requested change of whether one file in a synchronized revision is
+marked as important for reviewers.
+"""
+input MarkChangeRequestFileImportantInput {
+    """
+    The changeset to edit.
+    """
+    changeRequest: ID!
+    """
+    The synchronized base commit shown to the author (not the merge base).
+    """
+    expectedBaseOID: GitObjectID!
+    """
+    The synchronized head commit shown to the author.
+    """
+    expectedHeadOID: GitObjectID!
+    """
+    The changed file path.
+    """
+    path: String!
+    """
+    Whether to mark or unmark the file.
+    """
+    important: Boolean!
+}
+
+"""
 Input for submitting a review for a code-host change request.
 """
 input SubmitChangeRequestReviewInput {
@@ -2032,8 +2507,8 @@ input SubmitChangeRequestReviewInput {
     """
     action: ChangeRequestReviewAction!
     """
-    An optional review comment. A non-empty body is required for COMMENT and
-    REQUEST_CHANGES actions.
+    An optional review comment. A non-empty body is required for
+    REQUEST_CHANGES actions, and for COMMENT actions without threads.
     """
     body: String
     """
@@ -2075,6 +2550,40 @@ input ChangeRequestReviewDraftThread {
 }
 
 """
+Input for posting a general comment, without a file or revision anchor.
+"""
+input AddChangeRequestCommentInput {
+    """
+    The change request to comment on.
+    """
+    changeRequest: ID!
+    """
+    The comment as code-host markup.
+    """
+    body: String!
+    """
+    A key the client generates for the comment, such as a UUID, and sends again
+    when it retries. A retry with the same key returns the comment stored first,
+    even if its body differs, instead of storing it again.
+    """
+    idempotencyKey: String
+}
+
+"""
+The result of posting a general conversation comment.
+"""
+type ChangeRequestCommentPayload {
+    """
+    Whether the comment was stored.
+    """
+    status: SubmitChangeRequestReviewStatus!
+    """
+    The created GENERAL discussion on success.
+    """
+    discussion: ChangeRequestReviewThread
+}
+
+"""
 Input for starting a change request review thread.
 """
 input AddChangeRequestReviewThreadInput {
@@ -2083,8 +2592,8 @@ input AddChangeRequestReviewThreadInput {
     """
     changeRequest: ID!
     """
-    The head commit of the diff the lines refer to. It must be the change
-    request's current head on the code host.
+    The head commit of the diff the lines refer to. The thread is posted on
+    this commit, even if the change request has newer commits by then.
     """
     expectedHeadOID: GitObjectID!
     """
@@ -2111,6 +2620,12 @@ input AddChangeRequestReviewThreadInput {
     The comment as code-host markup.
     """
     body: String!
+    """
+    A key the client generates for the comment, such as a UUID, and sends again
+    when it retries. A retry with the same key returns the comment stored first,
+    even if its body differs, instead of storing it again.
+    """
+    idempotencyKey: String
 }
 
 """
@@ -2125,6 +2640,12 @@ input ReplyToChangeRequestReviewThreadInput {
     The comment as code-host markup.
     """
     body: String!
+    """
+    A key the client generates for the comment, such as a UUID, and sends again
+    when it retries. A retry with the same key returns the comment stored first,
+    even if its body differs, instead of storing it again.
+    """
+    idempotencyKey: String
 }
 
 """
@@ -2142,11 +2663,66 @@ The result of deleting a change request review comment.
 """
 type DeleteChangeRequestReviewCommentPayload {
     """
-    The outcome of deleting the comment. Deleting a comment that no longer
-    exists succeeds. The comment disappears from the change request's
-    reviewThreads after the next synchronization.
+    The outcome of deleting the comment. Deleting a comment that is already
+    deleted succeeds.
     """
     status: SubmitChangeRequestReviewStatus!
+}
+
+"""
+Input for editing a change request review comment.
+"""
+input UpdateChangeRequestReviewCommentInput {
+    """
+    The comment to edit.
+    """
+    comment: ID!
+    """
+    The comment's new body as code-host markup.
+    """
+    body: String!
+}
+
+"""
+The result of editing a change request review comment.
+"""
+type UpdateChangeRequestReviewCommentPayload {
+    """
+    The outcome of editing the comment.
+    """
+    status: SubmitChangeRequestReviewStatus!
+    """
+    The edited comment when status is SUCCESS.
+    """
+    comment: ChangeRequestReviewComment
+}
+
+"""
+Input for adding or removing a reaction to a change request comment.
+"""
+input ChangeRequestCommentReactionInput {
+    """
+    The comment to react to.
+    """
+    comment: ID!
+    """
+    The reaction's emoji.
+    """
+    emoji: String!
+}
+
+"""
+The result of adding or removing a reaction to a change request comment.
+"""
+type ChangeRequestCommentReactionPayload {
+    """
+    The outcome of changing the reaction.
+    """
+    status: SubmitChangeRequestReviewStatus!
+    """
+    The comment with its reactions when status is SUCCESS.
+    """
+    comment: ChangeRequestReviewComment
 }
 
 """
@@ -2158,16 +2734,11 @@ type ChangeRequestReviewCommentPayload {
     """
     status: SubmitChangeRequestReviewStatus!
     """
-    The latest head commit when status is HEAD_CHANGED.
-    """
-    currentHeadOID: GitObjectID
-    """
     The ID of the thread containing the comment when status is SUCCESS.
     """
     threadID: ID
     """
-    The posted comment when status is SUCCESS. It appears in the change
-    request's reviewThreads after the next synchronization.
+    The stored comment when status is SUCCESS.
     """
     comment: ChangeRequestReviewComment
 }

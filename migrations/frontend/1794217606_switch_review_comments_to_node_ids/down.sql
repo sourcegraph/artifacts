@@ -1,0 +1,2 @@
+-- Node IDs can't be converted back to REST IDs. Older code stores REST IDs
+-- again when it next synchronizes a change request.

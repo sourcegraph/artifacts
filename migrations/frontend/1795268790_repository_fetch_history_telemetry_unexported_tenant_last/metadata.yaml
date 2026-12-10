@@ -1,0 +1,3 @@
+name: repository_fetch_history_telemetry_unexported_tenant_last
+parents: [1795222061]
+createIndexConcurrently: true

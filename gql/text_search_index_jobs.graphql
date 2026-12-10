@@ -1,0 +1,387 @@
+"""
+The state of a search index job with the Zoekt indexer.
+"""
+enum TextSearchIndexJobState {
+    """
+    The job is waiting for an indexer.
+    """
+    QUEUED
+    """
+    An indexer is running the job.
+    """
+    PROCESSING
+    """
+    An attempt failed and the job is queued to retry.
+    """
+    ERRORED
+    """
+    The job finished with an outcome other than FAILED, including SKIPPED.
+    """
+    SUCCEEDED
+    """
+    The job's last attempt failed and it is not retried.
+    """
+    FAILED
+}
+
+"""
+How a finished search index job ended.
+"""
+enum TextSearchIndexJobOutcome {
+    """
+    The job published a new index generation.
+    """
+    PUBLISHED
+    """
+    The job published the index generation a retired repository had, because
+    it was still current.
+    """
+    RESTORED
+    """
+    The job removed a deleted or blocked repository from search by publishing
+    a tombstone.
+    """
+    RETIRED
+    """
+    The job found the index already current.
+    """
+    UNCHANGED
+    """
+    A newer publication replaced the job's generation before it was searched.
+    """
+    SUPERSEDED
+    """
+    The job had nothing to index, such as a repository that is not cloned yet.
+    It is not retried.
+    """
+    SKIPPED
+    """
+    The job failed.
+    """
+    FAILED
+}
+
+"""
+Why a repository was queued for search indexing with the Zoekt indexer.
+"""
+enum TextSearchIndexJobReason {
+    """
+    An administrator requested reindexing.
+    """
+    MANUAL
+    """
+    Webservers could not load the repository's index.
+    """
+    REPAIR
+    """
+    The repository was deleted or blocked, or its retired index can be
+    released.
+    """
+    RETIRE
+    """
+    The repository has no index yet.
+    """
+    NOT_INDEXED
+    """
+    A fetch changed the repository's refs.
+    """
+    FETCH
+    """
+    The repository's indexing options changed.
+    """
+    OPTIONS
+    """
+    The periodic reconciler found the index out of date.
+    """
+    RECONCILE
+    """
+    An older Zoekt index format or feature version built the repository's
+    index.
+    """
+    FORMAT_UPGRADE
+    """
+    The stored reason is not recognized by this Sourcegraph version.
+    """
+    UNKNOWN
+}
+
+"""
+A step of a search index job, in the order indexers go through them.
+"""
+enum TextSearchIndexJobPhase {
+    """
+    An indexer claimed the job.
+    """
+    CLAIMED
+    """
+    The indexer is resolving the repository's index options and branches.
+    """
+    RESOLVING
+    """
+    The indexer is fetching the repository from gitserver.
+    """
+    FETCHING
+    """
+    The indexer is building shards.
+    """
+    INDEXING
+    """
+    The indexer is uploading shards and the manifest to object storage.
+    """
+    UPLOADING
+    """
+    The indexer is publishing the generation.
+    """
+    PUBLISHING
+    """
+    The indexer is asking webservers to prepare the generation.
+    """
+    PREPARING
+    """
+    The stored phase is not recognized by this Sourcegraph version.
+    """
+    UNKNOWN
+}
+
+"""
+How a search index job built the shards of the generation it published.
+"""
+enum TextSearchIndexBuild {
+    """
+    The job built every shard.
+    """
+    FULL
+    """
+    The job built shards only for changed files, on top of the latest
+    generation's shards.
+    """
+    DELTA
+    """
+    The job reused the latest generation's shards with new repository
+    metadata, such as after a rename or visibility change.
+    """
+    METADATA
+}
+
+"""
+A branch a search index job indexed.
+"""
+type TextSearchIndexJobBranch {
+    """
+    The branch name, such as HEAD.
+    """
+    name: String!
+    """
+    The commit the job indexed for the branch.
+    """
+    commit: GitObjectID!
+}
+
+"""
+How long a search index job spent in one phase.
+"""
+type TextSearchIndexJobPhaseDuration {
+    """
+    The phase.
+    """
+    phase: TextSearchIndexJobPhase!
+    """
+    The time spent in the phase, in milliseconds.
+    """
+    durationMs: Int!
+}
+
+"""
+A queued, running or finished search index job with the Zoekt indexer.
+"""
+type TextSearchIndexJob implements Node {
+    """
+    The opaque identifier of this job. It stays the same from when the job is
+    queued until after it finished.
+    """
+    id: ID!
+    """
+    The repository the job indexes.
+    """
+    repository: Repository!
+    """
+    The current or final state of the job.
+    """
+    state: TextSearchIndexJobState!
+    """
+    How the job's last attempt ended, once the job finished. Null while the
+    job is queued, running or waiting to retry.
+    """
+    outcome: TextSearchIndexJobOutcome
+    """
+    Why the repository was queued.
+    """
+    reason: TextSearchIndexJobReason!
+    """
+    The queue priority of a queued or running job; higher runs first.
+    """
+    priority: Int
+    """
+    When the job was queued. A failed job retries once this time has passed.
+    """
+    queuedAt: DateTime!
+    """
+    When an indexer started the job.
+    """
+    startedAt: DateTime
+    """
+    When the job finished.
+    """
+    finishedAt: DateTime
+    """
+    How long a finished job ran, in milliseconds.
+    """
+    durationMs: BigInt
+    """
+    The indexer that runs or ran the job.
+    """
+    indexer: String
+    """
+    The step a running job is in.
+    """
+    phase: TextSearchIndexJobPhase
+    """
+    The number of times a queued or running job has started.
+    """
+    attempts: Int
+    """
+    The error of a failed job, or of an errored job's last attempt, or why a
+    job was skipped.
+    """
+    error: String
+    """
+    The generation the job published, if any.
+    """
+    generation: Int
+    """
+    The branches a finished job indexed and their commits.
+    """
+    branches: [TextSearchIndexJobBranch!]!
+    """
+    How long each phase of a finished job took, in the order indexers go
+    through them.
+    """
+    phaseDurations: [TextSearchIndexJobPhaseDuration!]!
+    """
+    How the job built shards, or null if it built none.
+    """
+    build: TextSearchIndexBuild
+    """
+    Why a repository built as a delta was built in full instead, such as "too
+    many shards", which compacts its shards.
+    """
+    fullBuildReason: String
+}
+
+"""
+A cursor-paginated list of search index jobs.
+"""
+type TextSearchIndexJobConnection {
+    """
+    The jobs in this page.
+    """
+    nodes: [TextSearchIndexJob!]!
+    """
+    Pagination information for this page.
+    """
+    pageInfo: ConnectionPageInfo!
+}
+
+"""
+A summary of the search index queue and of generations waiting for activation
+with the Zoekt indexer.
+"""
+type TextSearchIndexQueueSummary {
+    """
+    The number of queued jobs that are due.
+    """
+    queued: Int!
+    """
+    The number of errored jobs, which are queued to retry a failed attempt.
+    """
+    waiting: Int!
+    """
+    When the oldest due queued job was queued.
+    """
+    oldestQueuedAt: DateTime
+    """
+    The number of jobs indexers are running.
+    """
+    processing: Int!
+    """
+    The number of jobs that finished in the FAILED state in the last 24 hours.
+    """
+    recentFailures: Int!
+    """
+    The number of published generations that are not searched yet because
+    too few webservers have prepared them.
+    """
+    pendingActivations: Int!
+    """
+    When the oldest generation waiting for activation was published.
+    """
+    oldestPendingActivationAt: DateTime
+}
+
+extend type Site {
+    """
+    Whether the Zoekt indexer is enabled.
+    """
+    zoektIndexerEnabled: Boolean!
+}
+
+extend type Query {
+    """
+    Search index jobs with the Zoekt indexer: queued, running and
+    finished, newest first. Requires REPO_MANAGEMENT#READ or
+    REPO_MANAGEMENT#WRITE permission, or site-administrator access.
+    Results are limited to repositories the user can access. Fails when
+    the Zoekt indexer is off.
+    """
+    textSearchIndexJobs(
+        """
+        Returns the first n jobs.
+        """
+        first: Int
+        """
+        Returns jobs after this cursor.
+        """
+        after: String
+        """
+        Returns the last n jobs.
+        """
+        last: Int
+        """
+        Returns jobs before this cursor.
+        """
+        before: String
+        """
+        Limits results to this repository.
+        """
+        repoID: ID
+        """
+        Filters repository names with a case-insensitive substring match.
+        """
+        query: String
+        """
+        Filters by job state.
+        """
+        state: TextSearchIndexJobState
+        """
+        Filters by reason.
+        """
+        reason: TextSearchIndexJobReason
+    ): TextSearchIndexJobConnection!
+    """
+    A summary of the search index queue with the Zoekt indexer.
+    Requires the same access as textSearchIndexJobs, and counts only
+    repositories the user can access. Fails when the Zoekt indexer
+    is off.
+    """
+    textSearchIndexQueueSummary: TextSearchIndexQueueSummary!
+}

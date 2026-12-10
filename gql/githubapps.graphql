@@ -9,9 +9,8 @@ extend type Mutation {
     """
     Refresh a GitHub App. This fetches information about the GitHub app and updates all installations
     associated with it.
-    🚨 SECURITY: Authorization depends on the App's kind. Site credential Apps require site-admin;
-    user credential Apps require site-admin or the creating user; all other Apps require site-admin
-    or REPO_MANAGEMENT#READ permission.
+    🚨 SECURITY: Requires site-admin, REPO_MANAGEMENT#READ permission, or a Batch Changes user
+    credential owned by the current user that is backed by this App.
     """
     refreshGitHubApp(gitHubApp: ID!): EmptyResponse
 
@@ -33,10 +32,16 @@ extend type Mutation {
 
 extend type Query {
     """
-    All configured GitHub Apps, optionally filtered by the domain in which they are used.
+    All configured GitHub Apps, optionally filtered by the domain they were created for and by a
+    capability they have. With excludePersonal, users' personal Batch Changes Apps are left out:
+    they belong to their users, not the site.
     🚨 SECURITY: Requires site-admin or REPO_MANAGEMENT#READ permission.
     """
-    gitHubApps(domain: GitHubAppDomain): GitHubAppConnection!
+    gitHubApps(
+        domain: GitHubAppDomain
+        capability: GitHubAppCapability
+        excludePersonal: Boolean = false
+    ): GitHubAppConnection!
     """
     GitHub Apps configured as Batch Changes credentials for a user.
     🚨 SECURITY: Requires site-admin or the same user.
@@ -47,6 +52,28 @@ extend type Query {
     🚨 SECURITY: Requires site-admin or REPO_MANAGEMENT#READ permission.
     """
     gitHubAppByAppID(appID: Int!, baseURL: String!): GitHubApp
+    """
+    The permissions and webhook events a new GitHub App has to request in its manifest so that it
+    has all of the given capabilities. This is static configuration derived from the capability
+    definitions and reads no user data, so it requires no special permission.
+    """
+    gitHubAppManifestDefaults(capabilities: [GitHubAppCapability!]!): GitHubAppManifestDefaults!
+}
+
+"""
+What a new GitHub App's manifest should request so that the App has a set of capabilities. Field
+names follow the default_permissions and default_events keys of the GitHub App manifest.
+"""
+type GitHubAppManifestDefaults {
+    """
+    The permissions to request, sorted by name. Where two capabilities need the same permission at
+    different levels, the higher level is used.
+    """
+    permissions: [GitHubAppPermission!]!
+    """
+    The webhook events to subscribe to, sorted by name.
+    """
+    events: [String!]!
 }
 
 """
@@ -72,7 +99,91 @@ enum GitHubAppDomain {
 }
 
 """
-GitHubAppKind enumerates the purposes of GitHub Apps.
+GitHubAppCapability names something Sourcegraph can do with a GitHub App. Whether an App has a
+capability is decided by the permissions GitHub reports for it, not by the kind it was created with,
+so one App can serve several features when it holds the permissions all of them need.
+"""
+enum GitHubAppCapability {
+    """
+    Clone repositories and list them for a code host connection.
+    """
+    REPO_SYNC
+    """
+    Sync repository permissions through organization and team membership.
+    """
+    GROUPS_CACHE
+    """
+    Sign users in through the App's OAuth client.
+    """
+    AUTH_PROVIDER
+    """
+    Recreate Batch Changes commits through the GitHub API so GitHub marks them as verified.
+    """
+    COMMIT_SIGNING
+    """
+    Push branches and open pull requests as a Batch Changes credential.
+    """
+    PUBLISH_CHANGESETS
+    """
+    Sync pull requests, their reviews and their CI status for Review.
+    """
+    PULL_REQUEST_SYNC
+}
+
+"""
+One GitHub App permission together with its access level, for example contents: write.
+"""
+type GitHubAppPermission {
+    """
+    The permission name as GitHub reports it, for example "contents" or "pull_requests".
+    """
+    name: String!
+    """
+    The label GitHub shows for the permission in the App settings UI, for example "Repository contents".
+    """
+    displayName: String!
+    """
+    The access level granted for the permission.
+    """
+    level: GitHubAppPermissionLevel!
+}
+
+"""
+The access level of a GitHub App permission. Higher levels include the lower ones: WRITE
+includes READ.
+"""
+enum GitHubAppPermissionLevel {
+    """
+    Read-only access.
+    """
+    READ
+    """
+    Read and write access.
+    """
+    WRITE
+    """
+    Administrative access.
+    """
+    ADMIN
+}
+
+"""
+The repositories of an account a GitHub App installation has access to.
+"""
+enum GitHubAppRepositorySelection {
+    """
+    All repositories of the account, including ones created later.
+    """
+    ALL
+    """
+    Only the repositories the account owner selected.
+    """
+    SELECTED
+}
+
+"""
+GitHubAppKind enumerates the purposes GitHub Apps were created for. It only records how an App was
+set up; what an App can be used for is decided by its permissions (see GitHubApp.capabilities).
 """
 enum GitHubAppKind {
     """
@@ -187,6 +298,22 @@ type GitHubApp implements Node {
     The kind of the GitHub App (e.g. "REPO_SYNC", "COMMIT_SIGNING", "SITE_CREDENTIAL")
     """
     kind: String!
+        @deprecated(
+            reason: "The kind only records what the App was created for. Use capabilities and missingPermissions to decide what it can be used for."
+        )
+    """
+    The permissions GitHub has granted the App, sorted by name. Until the permissions have been
+    synced from GitHub this is the set the App's kind requested when it was created.
+    """
+    permissions: [GitHubAppPermission!]!
+    """
+    Everything the App's permissions allow it to be used for.
+    """
+    capabilities: [GitHubAppCapability!]!
+    """
+    The permissions the App is missing for the given capability. Empty if the App has the capability.
+    """
+    missingPermissions(capability: GitHubAppCapability!): [GitHubAppPermission!]!
     """
     The slug of the GitHub App
     """
@@ -243,6 +370,9 @@ type GitHubApp implements Node {
     Missing permissions required for groups caching. Empty if all required permissions are granted.
     """
     missingRequiredPermissions: [String!]!
+        @deprecated(
+            reason: "Use missingPermissions(capability: GROUPS_CACHE). Unlike this field it reports for Apps of every domain, falls back to the permissions the App's kind requested while permissions have not been synced, and returns GitHubAppPermission objects instead of strings."
+        )
 }
 
 """
@@ -293,6 +423,22 @@ type Installation {
     The account on which the App was installed
     """
     account: GitHubAccount!
+    """
+    The permissions this installation has been granted, sorted by name. Installations can lag
+    behind the App: when an App requests new permissions, each installation keeps its old grants
+    until the account owner accepts the new ones. Empty if not synced yet.
+    """
+    permissions: [GitHubAppPermission!]!
+    """
+    Whether the App was installed on all repositories of the account or on selected ones. Null
+    if not synced yet.
+    """
+    repositorySelection: GitHubAppRepositorySelection
+    """
+    The permissions this installation is missing for the given capability. Empty if the
+    installation has the capability or its permissions have not been synced yet.
+    """
+    missingPermissions(capability: GitHubAppCapability!): [GitHubAppPermission!]!
     """
     The external services derived from this installation.
     """

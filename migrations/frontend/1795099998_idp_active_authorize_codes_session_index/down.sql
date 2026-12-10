@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS idp_authorize_codes_active_session_idx;

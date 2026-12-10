@@ -1,0 +1,1 @@
+-- Backfilled publication grants are retained on rollback.

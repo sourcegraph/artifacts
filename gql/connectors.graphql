@@ -160,7 +160,9 @@ extend type Mutation {
     disconnectConnector(connector: ID!): Connector!
     """
     Stores the current user's API token for a connector with per-user tokens,
-    after checking that the server accepts it.
+    after checking that the server accepts it. For USER_BASIC, token is
+    base64(username:password), without the Basic prefix; the password can be
+    an API token.
     """
     setConnectorUserToken(connector: ID!, token: String!): Connector!
     """
@@ -198,6 +200,11 @@ enum ConnectorAuthType {
     """
     BEARER
     """
+    HTTP Basic credentials shared by all users, encoded as base64(username:password).
+    The password can be an API token.
+    """
+    BASIC
+    """
     Every user authorizes the connector with OAuth. Sourcegraph discovers the
     authorization server from the MCP server.
     """
@@ -206,6 +213,11 @@ enum ConnectorAuthType {
     Every user provides their own API token, which is sent as a bearer token.
     """
     USER_TOKEN
+    """
+    Every user provides their own HTTP Basic credentials, encoded as
+    base64(username:password). The password can be an API token.
+    """
+    USER_BASIC
 }
 
 """
@@ -254,6 +266,11 @@ input CreateConnectorInput {
     """
     bearerToken: String
     """
+    Required for BASIC. Base64-encoded username:password, without the Basic
+    prefix. The password can be an API token.
+    """
+    basicToken: String
+    """
     For OAUTH, a preregistered OAuth client ID for authorization servers that
     do not support dynamic client registration.
     """
@@ -291,6 +308,11 @@ input UpdateConnectorInput {
     A new bearer token for BEARER. Omit to keep the current token.
     """
     bearerToken: String
+    """
+    New credentials for BASIC, encoded as base64(username:password) without
+    the Basic prefix. Omit to keep the current credentials.
+    """
+    basicToken: String
     """
     A preregistered OAuth client ID. Omit to use dynamic client registration.
     """

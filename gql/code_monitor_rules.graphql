@@ -347,7 +347,7 @@ type CodeMonitorRuleRun {
     """
     id: ID!
     """
-    Actual search worker state.
+    Search worker state, or skipped when the search finished without running.
     """
     searchState: String!
     """
